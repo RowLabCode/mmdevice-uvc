@@ -1,0 +1,38 @@
+# Build artifacts
+build/
+
+# Visual Studio files
+.vs/
+*.vcxproj.user
+*.suo
+*.user
+*.userosscache
+*.sln.docstates
+*.VC.db
+*.VC.VC.opendb
+
+# Windows files
+Thumbs.db
+Desktop.ini
+*.db
+
+# Temporary files
+*.tmp
+*.temp
+*~
+*.log
+*.cache
+
+# Generated binaries
+*.exe
+*.dll
+*.lib
+*.obj
+*.pdb
+*.ilk
+*.exp
+*.idb
+*.ipdb
+
+# GitHub specific
+.github/
