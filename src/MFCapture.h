@@ -72,6 +72,9 @@ public:
     // --- Exposure helpers ---
     int  SetExposure(double ms);
     double GetExposure() const;
+    // Returns true if the camera driver supports manual exposure control.
+    // When false, Exposure should be presented as read-only in the UI.
+    bool SupportsManualExposure() const;
 
     // --- ROI (via Media Foundation) ---
     int  SetROI(unsigned x, unsigned y, unsigned w, unsigned h);
@@ -115,6 +118,16 @@ private:
     UINT32 components_    = 1;
     double fps_           = 30.0;
     GUID   subtype_       = {};
+
+    // Cached format list (populated before ConfigureDecoder alters native types)
+    std::vector<MFFormat> cachedFormats_;
+
+    // True when the output buffer needs a vertical flip (bottom-up delivery)
+    bool needsFlip_ = false;
+    // Actual row byte stride from MF (abs value of MF_MT_DEFAULT_STRIDE).
+    // May be larger than width_ * bytesPerPixel_ due to alignment padding.
+    // Always use this as the source stride when copying raw MF buffers.
+    UINT32 mfStride_ = 0;
 
     // ROI (software crop)
     unsigned roiX_ = 0, roiY_ = 0, roiW_ = 0, roiH_ = 0;

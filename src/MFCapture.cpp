@@ -235,17 +235,29 @@ int MFCapture::Open(const std::wstring& symbolicLink) {
 
 int MFCapture::CreateSourceReader() {
     IMFAttributes* readerAttr = nullptr;
-    HRESULT hr = MFCreateAttributes(&readerAttr, 2);
+    HRESULT hr = MFCreateAttributes(&readerAttr, 4);
     if (SUCCEEDED(hr)) {
         // Enable hardware transforms (GPU decode if available)
         readerAttr->SetUINT32(MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS, TRUE);
         // Low-latency mode
         readerAttr->SetUINT32(MF_LOW_LATENCY, TRUE);
+        // Allow the Source Reader to insert video processing transforms
+        // (colour converters, resizers) so that requesting RGB24/RGB32 output
+        // works even when the camera delivers YUY2, NV12, or MJPEG natively.
+        // Without this, SetCurrentMediaType(RGB24) fails and we fall through
+        // to the native (mono/YUV) passthrough path.
+        readerAttr->SetUINT32(MF_SOURCE_READER_ENABLE_VIDEO_PROCESSING, TRUE);
     }
 
     hr = MFCreateSourceReaderFromMediaSource(source_, readerAttr, &reader_);
     SafeRelease(readerAttr);
     if (FAILED(hr)) return (int)hr;
+
+    // Cache all supported native formats NOW, before ConfigureDecoder() calls
+    // SetCurrentMediaType().  On many webcam drivers SetCurrentMediaType resets
+    // the native-type enumeration, so GetNativeMediaType(i) for i > 0 fails
+    // afterwards, making the resolution list appear empty.
+    cachedFormats_ = GetSupportedFormatsLocked();
 
     return ConfigureDecoder();
 }
@@ -253,30 +265,57 @@ int MFCapture::CreateSourceReader() {
 int MFCapture::ConfigureDecoder() {
     if (!reader_) return -1;
 
-    // Get the native media type
-    IMFMediaType* nativeType = nullptr;
-    HRESULT hr = reader_->GetNativeMediaType(
-        (DWORD)MF_SOURCE_READER_FIRST_VIDEO_STREAM, 0, &nativeType);
-    if (FAILED(hr)) return (int)hr;
+    // --- Step 1: Obtain base native type (for dimensions and as output-type template) ---
+    //
+    // Per MSDN guidance, the reliable way to insert a Source Reader decoder
+    // (e.g. MJPEG → RGB24) is to:
+    //   1. Get the native media type to read its frame-size / frame-rate.
+    //   2. Clone it, then override only MF_MT_SUBTYPE with the desired RGB format.
+    //   3. Call SetCurrentMediaType with the cloned type.
+    //
+    // This gives MF all the attributes it needs (frame size, frame rate, aspect
+    // ratio) without hard-coding specific values that may differ from what the
+    // decoder actually produces (e.g. MJPEG with 16-pixel height alignment).
+    //
+    // For the initial open (width_==0) we read native type index 0.
+    // For SetFormat calls (width_ already set by caller) GetCurrentMediaType
+    // returns the native type that SetFormat just configured.
 
-    MFGetAttributeSize(nativeType, MF_MT_FRAME_SIZE, &width_, &height_);
+    IMFMediaType* baseType = nullptr;
 
-    UINT32 num = 0, den = 1;
-    MFGetAttributeRatio(nativeType, MF_MT_FRAME_RATE, &num, &den);
-    fps_ = (den > 0) ? (double)num / den : 30.0;
+    if (width_ == 0 || height_ == 0) {
+        // Initial open — read default (index 0) native type
+        HRESULT hr0 = reader_->GetNativeMediaType(
+            (DWORD)MF_SOURCE_READER_FIRST_VIDEO_STREAM, 0, &baseType);
+        if (FAILED(hr0)) return (int)hr0;
 
-    GUID nativeSub = {};
-    nativeType->GetGUID(MF_MT_SUBTYPE, &nativeSub);
-    SafeRelease(nativeType);
+        MFGetAttributeSize(baseType, MF_MT_FRAME_SIZE, &width_, &height_);
+        UINT32 num = 0, den = 1;
+        MFGetAttributeRatio(baseType, MF_MT_FRAME_RATE, &num, &den);
+        fps_ = (den > 0) ? (double)num / den : 30.0;
+    } else {
+        // SetFormat path — native input type was already set by SetFormat;
+        // GetCurrentMediaType reflects that choice.
+        reader_->GetCurrentMediaType(
+            (DWORD)MF_SOURCE_READER_FIRST_VIDEO_STREAM, &baseType);
+    }
 
-    // Request RGB24 output (Source Reader will insert a decoder/converter)
+    // --- Step 2: Build output-type descriptor ---
+    // Use a *minimal* type (major type + subtype only).  IMFSourceReader::
+    // SetCurrentMediaType uses IMFMediaType::IsEqual to find a matching decoder
+    // output, and any extra attributes we copy from the native (compressed) type
+    // (frame size, frame rate, PAR) can cause false mismatches when the MJPEG
+    // decoder pads frame dimensions to 16-pixel boundaries.  Partial types
+    // with just major type + subtype are explicitly supported per MSDN.
+    // Actual dimensions are read back from GetCurrentMediaType below.
+    SafeRelease(baseType);   // no longer needed for output type construction
+
     IMFMediaType* outType = nullptr;
-    hr = MFCreateMediaType(&outType);
+    HRESULT hr = MFCreateMediaType(&outType);
     if (FAILED(hr)) return (int)hr;
 
     outType->SetGUID(MF_MT_MAJOR_TYPE, MFMediaType_Video);
     outType->SetGUID(MF_MT_SUBTYPE, MFVideoFormat_RGB24);
-    MFSetAttributeSize(outType, MF_MT_FRAME_SIZE, width_, height_);
 
     hr = reader_->SetCurrentMediaType(
         (DWORD)MF_SOURCE_READER_FIRST_VIDEO_STREAM, nullptr, outType);
@@ -306,7 +345,6 @@ int MFCapture::ConfigureDecoder() {
             (DWORD)MF_SOURCE_READER_FIRST_VIDEO_STREAM, &curType);
         if (curType) {
             curType->GetGUID(MF_MT_SUBTYPE, &subtype_);
-            // Estimate bytes per pixel
             UINT32 stride = 0;
             curType->GetUINT32(MF_MT_DEFAULT_STRIDE, &stride);
             bytesPerPixel_ = (stride > 0 && width_ > 0) ? stride / width_ : 2;
@@ -319,7 +357,35 @@ int MFCapture::ConfigureDecoder() {
 
     SafeRelease(outType);
 
-    // Try to set exposure auto initially so we get a usable image
+    // Read back the actual negotiated output type to get accurate frame
+    // dimensions (decoder may adjust for stride alignment) and to detect
+    // bottom-up delivery (negative MF_MT_DEFAULT_STRIDE).
+    needsFlip_ = false;
+    {
+        IMFMediaType* actualType = nullptr;
+        if (SUCCEEDED(reader_->GetCurrentMediaType(
+                (DWORD)MF_SOURCE_READER_FIRST_VIDEO_STREAM, &actualType)) && actualType) {
+            UINT32 outW = 0, outH = 0;
+            if (SUCCEEDED(MFGetAttributeSize(actualType, MF_MT_FRAME_SIZE, &outW, &outH))
+                    && outW > 0 && outH > 0) {
+                width_  = outW;
+                height_ = outH;
+            }
+            // MF_MT_DEFAULT_STRIDE is stored as UINT32 but is semantically INT32;
+            // a negative value signals bottom-up (flipped) row order.
+            UINT32 strideU = 0;
+            actualType->GetUINT32(MF_MT_DEFAULT_STRIDE, &strideU);
+            INT32 strideSigned = static_cast<INT32>(strideU);
+            needsFlip_ = (strideSigned < 0);
+            // Store the absolute stride; fall back to packed width if not set.
+            mfStride_ = (strideSigned != 0)
+                ? static_cast<UINT32>(std::abs(strideSigned))
+                : width_ * bytesPerPixel_;
+            SafeRelease(actualType);
+        }
+    }
+
+    // Cache initial exposure value
     if (camControl_) {
         long val, flags;
         HRESULT hrc = camControl_->Get(CameraControl_Exposure, &val, &flags);
@@ -388,6 +454,12 @@ std::vector<MFFormat> MFCapture::GetSupportedFormatsLocked() const {
 
 std::vector<MFFormat> MFCapture::GetSupportedFormats() const {
     std::lock_guard<std::mutex> lk(mutex_);
+    // Return the pre-cached list (populated before SetCurrentMediaType was
+    // called in ConfigureDecoder, which can destroy native-type enumeration
+    // on some webcam drivers).
+    if (!cachedFormats_.empty())
+        return cachedFormats_;
+    // Fallback: enumerate live if cache is empty (e.g. called before Open).
     return GetSupportedFormatsLocked();
 }
 
@@ -396,9 +468,10 @@ int MFCapture::SetFormat(UINT32 width, UINT32 height, double fps,
     std::lock_guard<std::mutex> lk(mutex_);
     if (!reader_) return -1;
 
-    // Use lock-free variant — we already hold mutex_; calling the public
-    // GetSupportedFormats() would try to re-acquire it, aborting the process.
-    auto formats = GetSupportedFormatsLocked();
+    // Use the pre-cached format list — avoid calling GetSupportedFormatsLocked()
+    // here because on some drivers the native-type enumeration is corrupted after
+    // the first SetCurrentMediaType call in ConfigureDecoder.
+    auto formats = cachedFormats_.empty() ? GetSupportedFormatsLocked() : cachedFormats_;
 
     // Find best matching native format
     int bestIdx = -1;
@@ -440,7 +513,8 @@ int MFCapture::SetFormat(UINT32 width, UINT32 height, double fps,
     fps_ = (formats[bestIdx].fpsDenominator > 0) ?
            (double)formats[bestIdx].fpsNumerator / formats[bestIdx].fpsDenominator : fps_;
 
-    // Re-apply RGB output conversion
+    // Re-configure the decoder to get the correct stride/flip direction and
+    // bytes-per-pixel for the new resolution.
     return ConfigureDecoder();
 }
 
@@ -500,8 +574,10 @@ int MFCapture::ReadOneSample(unsigned char* buf, size_t bufSize, DWORD timeoutMs
     hr = mediaBuf->Lock(&rawData, &maxLen, &curLen);
     if (SUCCEEDED(hr)) {
         // Handle ROI crop
+        // Handle ROI crop
         if (roiW_ > 0 && roiH_ > 0) {
-            UINT32 srcStride = width_ * bytesPerPixel_;
+            // Use mfStride_ (actual padded row stride) as the source stride.
+            UINT32 srcStride = mfStride_ ? mfStride_ : width_ * bytesPerPixel_;
             UINT32 dstStride = roiW_ * bytesPerPixel_;
             size_t needed = (size_t)dstStride * roiH_;
             if (bufSize >= needed) {
@@ -515,17 +591,17 @@ int MFCapture::ReadOneSample(unsigned char* buf, size_t bufSize, DWORD timeoutMs
                 }
             }
         } else {
-            // Full frame — MF delivers bottom-up RGB, flip to top-down
-            UINT32 stride = width_ * bytesPerPixel_;
-            size_t needed = (size_t)stride * height_;
-            if (bufSize >= needed && curLen >= needed) {
+            // Full frame — copy row-by-row stripping padding.
+            UINT32 srcStride = mfStride_ ? mfStride_ : width_ * bytesPerPixel_;
+            UINT32 dstStride = width_ * bytesPerPixel_;
+            size_t needed    = (size_t)dstStride * height_;
+            if (bufSize >= needed) {
                 for (unsigned row = 0; row < height_; row++) {
-                    memcpy(buf + row * stride,
-                           rawData + (height_ - 1 - row) * stride,
-                           stride);
+                    unsigned srcRow = needsFlip_ ? (height_ - 1 - row) : row;
+                    memcpy(buf + row * dstStride,
+                           rawData + srcRow * srcStride,
+                           dstStride);
                 }
-            } else if (bufSize >= curLen) {
-                memcpy(buf, rawData, curLen);
             }
         }
         mediaBuf->Unlock();
@@ -555,6 +631,15 @@ int MFCapture::StartContinuous(FrameCallback cb) {
 
 void MFCapture::StopContinuous() {
     capturing_.store(false);
+    // Flush the source reader to unblock any ReadSample that is currently
+    // waiting for a frame from the camera.  Without this, StopContinuous can
+    // stall for up to one full frame period (= exposure time) before the
+    // capture thread notices that capturing_ is false.
+    {
+        std::lock_guard<std::mutex> lk(mutex_);
+        if (reader_)
+            reader_->Flush((DWORD)MF_SOURCE_READER_FIRST_VIDEO_STREAM);
+    }
     if (captureThread_) {
         WaitForSingleObject(captureThread_, 5000);
         CloseHandle(captureThread_);
@@ -570,21 +655,30 @@ DWORD WINAPI MFCapture::CaptureThreadProc(LPVOID param) {
     MFCapture* self = (MFCapture*)param;
 
     while (self->capturing_.load()) {
-        IMFSample* sample = nullptr;
-        DWORD streamIndex = 0, flags = 0;
-        LONGLONG timestamp = 0;
-
-        HRESULT hr;
+        // Grab a safe reference to reader_ under the lock, then release the
+        // lock before the blocking ReadSample call.  Holding the mutex across
+        // ReadSample would deadlock any concurrent SetExposure / GetExposure
+        // call (which also needs the mutex) for the full frame-wait period.
+        IMFSourceReader* reader = nullptr;
         {
             std::lock_guard<std::mutex> lk(self->mutex_);
             if (!self->reader_) break;
-            hr = self->reader_->ReadSample(
-                (DWORD)MF_SOURCE_READER_FIRST_VIDEO_STREAM,
-                0, &streamIndex, &flags, &timestamp, &sample);
+            reader = self->reader_;
+            reader->AddRef();
         }
+
+        IMFSample* sample = nullptr;
+        DWORD streamIndex = 0, flags = 0;
+        LONGLONG timestamp = 0;
+        HRESULT hr = reader->ReadSample(
+            (DWORD)MF_SOURCE_READER_FIRST_VIDEO_STREAM,
+            0, &streamIndex, &flags, &timestamp, &sample);
+        reader->Release();
 
         if (FAILED(hr) || (flags & MF_SOURCE_READERF_ENDOFSTREAM))
             break;
+        // After Flush() the source reader returns a null sample; the capturing_
+        // flag will have been cleared by StopContinuous() so the loop exits.
         if (!sample) continue;
 
         IMFMediaBuffer* mediaBuf = nullptr;
@@ -594,12 +688,25 @@ DWORD WINAPI MFCapture::CaptureThreadProc(LPVOID param) {
             DWORD maxLen = 0, curLen = 0;
             hr = mediaBuf->Lock(&rawData, &maxLen, &curLen);
             if (SUCCEEDED(hr) && self->frameCallback_) {
-                // Deliver frame via callback
-                // For continuous capture, deliver the raw buffer directly
-                // to minimize copies. The adapter will handle any flipping.
-                self->frameCallback_(
-                    rawData, curLen,
-                    self->width_, self->height_, self->bytesPerPixel_);
+                // De-stride: copy row-by-row stripping MF padding so the
+                // callback receives a tightly-packed buffer.
+                UINT32 w         = self->width_;
+                UINT32 h         = self->height_;
+                UINT32 srcStride = self->mfStride_ ? self->mfStride_ : w * self->bytesPerPixel_;
+                UINT32 dstStride = w * self->bytesPerPixel_;
+                bool   flip      = self->needsFlip_;
+                size_t needed    = (size_t)dstStride * h;
+
+                UINT32 bpp = self->bytesPerPixel_;
+
+                // Always copy into a temp buffer for de-striding and optional flip.
+                std::vector<BYTE> tmp(needed);
+                for (UINT32 row = 0; row < h; row++) {
+                    UINT32 srcRow = flip ? (h - 1 - row) : row;
+                    memcpy(tmp.data() + row * dstStride,
+                           rawData + srcRow * srcStride, dstStride);
+                }
+                self->frameCallback_(tmp.data(), needed, w, h, bpp);
                 mediaBuf->Unlock();
             }
             mediaBuf->Release();
@@ -663,6 +770,14 @@ std::vector<UVCControl> MFCapture::EnumerateControls() {
             continue;
         }
         if (SUCCEEDED(hr)) {
+            // A control is writable only when the driver advertises manual-mode
+            // support.  If only auto is available, manual Set() calls succeed
+            // at the COM layer but the hardware ignores them — mark read-only
+            // so the UI disables the widget rather than silently doing nothing.
+            const long kManualFlag = ctrl.isCamera
+                ? CameraControl_Flags_Manual      // 0x0002
+                : VideoProcAmp_Flags_Manual;       // 0x0002
+            ctrl.readOnly = !(ctrl.capsFlags & kManualFlag);
             result.push_back(ctrl);
         }
     }
@@ -670,26 +785,59 @@ std::vector<UVCControl> MFCapture::EnumerateControls() {
 }
 
 int MFCapture::GetControlValue(const UVCControl& ctrl, long& value, long& flags) {
-    std::lock_guard<std::mutex> lk(mutex_);
+    // Snapshot interface pointers under the lock, then call Get() without holding
+    // it.  camControl_/procAmp_ are only Released inside ReleaseAll() which runs
+    // after the capture thread has been joined, so the pointer remains valid here.
+    IAMCameraControl*  cc  = nullptr;
+    IAMVideoProcAmp*   vpa = nullptr;
+    {
+        std::lock_guard<std::mutex> lk(mutex_);
+        cc  = camControl_;
+        vpa = procAmp_;
+        if (cc)  cc->AddRef();
+        if (vpa) vpa->AddRef();
+    }
     HRESULT hr;
-    if (ctrl.isCamera && camControl_) {
-        hr = camControl_->Get(ctrl.property, &value, &flags);
-    } else if (!ctrl.isCamera && procAmp_) {
-        hr = procAmp_->Get(ctrl.property, &value, &flags);
+    if (ctrl.isCamera && cc) {
+        hr = cc->Get(ctrl.property, &value, &flags);
+        cc->Release();
+        if (vpa) vpa->Release();
+    } else if (!ctrl.isCamera && vpa) {
+        hr = vpa->Get(ctrl.property, &value, &flags);
+        if (cc) cc->Release();
+        vpa->Release();
     } else {
+        if (cc)  cc->Release();
+        if (vpa) vpa->Release();
         return -1;
     }
     return SUCCEEDED(hr) ? 0 : (int)hr;
 }
 
 int MFCapture::SetControlValue(const UVCControl& ctrl, long value, long flags) {
-    std::lock_guard<std::mutex> lk(mutex_);
+    // Same snapshot pattern as GetControlValue — avoids holding mutex_ across
+    // a potentially slow IAMCameraControl/IAMVideoProcAmp::Set call.
+    IAMCameraControl*  cc  = nullptr;
+    IAMVideoProcAmp*   vpa = nullptr;
+    {
+        std::lock_guard<std::mutex> lk(mutex_);
+        cc  = camControl_;
+        vpa = procAmp_;
+        if (cc)  cc->AddRef();
+        if (vpa) vpa->AddRef();
+    }
     HRESULT hr;
-    if (ctrl.isCamera && camControl_) {
-        hr = camControl_->Set(ctrl.property, value, flags);
-    } else if (!ctrl.isCamera && procAmp_) {
-        hr = procAmp_->Set(ctrl.property, value, flags);
+    if (ctrl.isCamera && cc) {
+        hr = cc->Set(ctrl.property, value, flags);
+        cc->Release();
+        if (vpa) vpa->Release();
+    } else if (!ctrl.isCamera && vpa) {
+        hr = vpa->Set(ctrl.property, value, flags);
+        if (cc) cc->Release();
+        vpa->Release();
     } else {
+        if (cc)  cc->Release();
+        if (vpa) vpa->Release();
         return -1;
     }
     return SUCCEEDED(hr) ? 0 : (int)hr;
@@ -918,29 +1066,50 @@ bool MFCapture::HasExtensionUnits() const {
 // ---------------------------------------------------------------------------
 
 int MFCapture::SetExposure(double ms) {
-    std::lock_guard<std::mutex> lk(mutex_);
-    if (!camControl_) return -1;
+    // Snapshot camControl_ under the lock, then call Set() WITHOUT holding it.
+    // Some camera drivers block inside camControl_->Set() while the hardware
+    // applies the new exposure (up to one full frame period at long exposures).
+    // Holding mutex_ across that call would starve the capture thread's brief
+    // AddRef section and could cause an apparent deadlock / UI hang.
+    IAMCameraControl* ctrl = nullptr;
+    {
+        std::lock_guard<std::mutex> lk(mutex_);
+        ctrl = camControl_;
+        if (ctrl) ctrl->AddRef();
+    }
+    if (!ctrl) return -1;
 
-    // DirectShow CameraControl_Exposure uses log2(seconds)
-    // ms -> seconds -> log2
     double seconds = ms / 1000.0;
     if (seconds <= 0) seconds = 1e-6;
     long log2val = (long)std::round(std::log2(seconds));
 
-    HRESULT hr = camControl_->Set(CameraControl_Exposure, log2val,
-                                  CameraControl_Flags_Manual);
-    if (SUCCEEDED(hr)) {
-        exposureMs_ = ms;
-    }
+    HRESULT hr = ctrl->Set(CameraControl_Exposure, log2val, CameraControl_Flags_Manual);
+    ctrl->Release();
+    if (SUCCEEDED(hr)) exposureMs_ = ms;
     return SUCCEEDED(hr) ? 0 : (int)hr;
 }
 
-double MFCapture::GetExposure() const {
+bool MFCapture::SupportsManualExposure() const {
     std::lock_guard<std::mutex> lk(mutex_);
-    if (!camControl_) return exposureMs_;
+    if (!camControl_) return false;
+    long minV, maxV, step, def, caps;
+    HRESULT hr = camControl_->GetRange(CameraControl_Exposure,
+                                       &minV, &maxV, &step, &def, &caps);
+    return SUCCEEDED(hr) && (caps & CameraControl_Flags_Manual);
+}
+
+double MFCapture::GetExposure() const {
+    IAMCameraControl* ctrl = nullptr;
+    {
+        std::lock_guard<std::mutex> lk(mutex_);
+        ctrl = camControl_;
+        if (ctrl) ctrl->AddRef();
+    }
+    if (!ctrl) return exposureMs_;
 
     long val = 0, flags = 0;
-    HRESULT hr = camControl_->Get(CameraControl_Exposure, &val, &flags);
+    HRESULT hr = ctrl->Get(CameraControl_Exposure, &val, &flags);
+    ctrl->Release();
     if (SUCCEEDED(hr)) {
         exposureMs_ = std::pow(2.0, (double)val) * 1000.0;
     }

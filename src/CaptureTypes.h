@@ -48,6 +48,10 @@ struct UVCControl {
     long         capsFlags;      // auto/manual capability flags
     bool         isCamera;       // true=CameraControl, false=VideoProcAmp
     long         property;       // DirectShow property enum value (or WinRT ID)
+    // True when the driver only supports auto mode and manual writes are silently
+    // ignored.  Set during enumeration from capsFlags.  Properties marked
+    // readOnly are created as read-only in MM so the UI disables them.
+    bool         readOnly = false;
 };
 
 // ---------------------------------------------------------------------------

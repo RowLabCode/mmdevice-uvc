@@ -61,6 +61,9 @@ public:
     // --- Exposure helpers ---
     int    SetExposure(double ms);
     double GetExposure() const;
+    // Returns true if the camera driver supports manual exposure control.
+    // When false, Exposure should be presented as read-only in the UI.
+    bool   SupportsManualExposure() const;
 
     // --- ROI (software crop) ---
     int  SetROI(unsigned x, unsigned y, unsigned w, unsigned h);

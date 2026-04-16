@@ -196,7 +196,11 @@ int CUVCCamera::Initialize() {
     if (idx < 0 || idx >= (int)deviceList_.size())
         idx = 0;
 
-    int ret = capture_.Open(idx);
+    // Use the OS-level device index stored in MFDeviceInfo::index.
+    // deviceIndex_ is a position in deviceList_; MFCapture::Open() re-enumerates
+    // via MFEnumDeviceSources, so pass the original index for correctness.
+    capture_.Close(); // defensive: ensure clean state if previous shutdown was incomplete
+    int ret = capture_.Open(deviceList_[idx].index);
     if (ret != 0)
         return ERR_CAMERA_OPEN_FAILED;
 
@@ -256,9 +260,18 @@ int CUVCCamera::Initialize() {
     std::vector<std::string> binValues = {"1", "2", "4"};
     SetAllowedValues(MM::g_Keyword_Binning, binValues);
 
-    // Exposure
-    CreateFloatProperty(MM::g_Keyword_Exposure, capture_.GetExposure(), false);
-    SetPropertyLimits(MM::g_Keyword_Exposure, 0.01, 10000.0);
+    // Exposure — probe hardware to decide if manual control is actually supported.
+    // Many webcam drivers accept Set() calls but the hardware ignores them; marking
+    // the property read-only prevents silent no-ops.
+    {
+        bool manualExp = capture_.SupportsManualExposure();
+        err = CreatePropertyWithHandler(MM::g_Keyword_Exposure,
+            std::to_string(capture_.GetExposure()).c_str(),
+            MM::Float, !manualExp, &CUVCCamera::OnExposure);
+        if (err != DEVICE_OK) return err;
+        if (manualExp)
+            SetPropertyLimits(MM::g_Keyword_Exposure, 0.01, 10000.0);
+    }
 
     // --- UVC Controls ---
     PopulateUVCControls();
@@ -462,9 +475,20 @@ int CUVCCamera::OnResolution(MM::PropertyBase* pProp, MM::ActionType eAct) {
         int ret = capture_.SetFormat(w, h);
         if (ret != 0) return ERR_FORMAT_FAILED;
 
-        imgWidth_ = capture_.GetWidth();
-        imgHeight_ = capture_.GetHeight();
-        imgBpp_ = capture_.GetBytesPerPixel();
+        imgWidth_      = capture_.GetWidth();
+        imgHeight_     = capture_.GetHeight();
+        imgBpp_        = capture_.GetBytesPerPixel();
+        imgComponents_ = capture_.GetComponents();
+        imgBitDepth_   = capture_.GetBitDepth();
+
+        // Refresh PixelType string to match new format
+        if (imgBpp_ == 3)
+            pixelType_ = "8bit RGB";
+        else if (imgBpp_ == 4)
+            pixelType_ = "32bit RGBA";
+        else
+            pixelType_ = "8bit Mono";
+
         ResizeImageBuffer();
     }
     return DEVICE_OK;
@@ -475,6 +499,18 @@ int CUVCCamera::OnPixelType(MM::PropertyBase* pProp, MM::ActionType eAct) {
         pProp->Set(pixelType_.c_str());
     }
     // Read-only for now (determined by camera format)
+    return DEVICE_OK;
+}
+
+int CUVCCamera::OnExposure(MM::PropertyBase* pProp, MM::ActionType eAct) {
+    if (eAct == MM::BeforeGet) {
+        pProp->Set(capture_.GetExposure());
+    } else if (eAct == MM::AfterSet) {
+        double val;
+        pProp->Get(val);
+        capture_.SetExposure(val);
+        OnExposureChanged(val);
+    }
     return DEVICE_OK;
 }
 
@@ -597,6 +633,18 @@ void CUVCCamera::PopulateResolutions() {
             resolutions.push_back(res);
     }
 
+    if (resolutions.empty()) {
+        // Driver returned no native media types — warn and fall back to the
+        // current format so the property at least has one selectable value.
+        LogMessage("WARNING: UVCCamera could not enumerate supported resolutions "
+                   "from this camera driver.  The Resolution property will be "
+                   "read-only (only the default format is available).  "
+                   "This is a known limitation of some UVC webcam drivers.", false);
+        std::ostringstream fallback;
+        fallback << capture_.GetWidth() << "x" << capture_.GetHeight();
+        resolutions.push_back(fallback.str());
+    }
+
     // Sort by total pixels (ascending)
     std::sort(resolutions.begin(), resolutions.end(),
         [](const std::string& a, const std::string& b) {
@@ -622,6 +670,12 @@ void CUVCCamera::PopulateResolutions() {
 void CUVCCamera::PopulateUVCControls() {
     uvcControls_ = capture_.EnumerateControls();
 
+    if (uvcControls_.empty()) {
+        LogMessage("WARNING: UVCCamera found no UVC controls (IAMVideoProcAmp / "
+                   "IAMCameraControl) on this camera.  This is normal for some "
+                   "USB webcams whose drivers do not expose these interfaces.", false);
+    }
+
     for (const auto& ctrl : uvcControls_) {
         std::string propName = std::string("UVC_") + ctrl.name;
 
@@ -630,8 +684,8 @@ void CUVCCamera::PopulateUVCControls() {
 
         int err = CreatePropertyWithHandler(propName.c_str(),
             std::to_string(ctrl.defaultVal).c_str(),
-            MM::Integer, false, &CUVCCamera::OnUVCControl);
-        if (err == DEVICE_OK) {
+            MM::Integer, ctrl.readOnly, &CUVCCamera::OnUVCControl);
+        if (err == DEVICE_OK && !ctrl.readOnly) {
             SetPropertyLimits(propName.c_str(), (double)ctrl.min, (double)ctrl.max);
         }
 

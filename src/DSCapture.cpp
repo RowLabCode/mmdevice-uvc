@@ -4,6 +4,7 @@
 #include "DSCapture.h"
 
 #include <dshow.h>
+#include <dvdmedia.h>  // VIDEOINFOHEADER2, FORMAT_VideoInfo2
 #include <cmath>
 #include <algorithm>
 #include <cstring>
@@ -522,22 +523,33 @@ int DSCapture::Open(int deviceIndex) {
                         continue;
                     if (!pmt) continue;
 
+                    // Support both FORMAT_VideoInfo and FORMAT_VideoInfo2
+                    // (MIPI/IPU cameras often negotiate FORMAT_VideoInfo2)
+                    UINT32 cw = 0, ch = 0;
+                    double cfps = 0;
                     if (pmt->formattype == FORMAT_VideoInfo && pmt->pbFormat) {
                         VIDEOINFOHEADER* vih = (VIDEOINFOHEADER*)pmt->pbFormat;
-                        UINT32 cw = vih->bmiHeader.biWidth;
-                        UINT32 ch = abs(vih->bmiHeader.biHeight);
-                        double cfps = (vih->AvgTimePerFrame > 0)
-                            ? 10000000.0 / vih->AvgTimePerFrame : 0;
+                        cw   = vih->bmiHeader.biWidth;
+                        ch   = (UINT32)abs(vih->bmiHeader.biHeight);
+                        cfps = (vih->AvgTimePerFrame > 0) ? 10000000.0 / vih->AvgTimePerFrame : 0;
+                    } else if (pmt->formattype == FORMAT_VideoInfo2 && pmt->pbFormat) {
+                        VIDEOINFOHEADER2* vih2 = (VIDEOINFOHEADER2*)pmt->pbFormat;
+                        cw   = vih2->bmiHeader.biWidth;
+                        ch   = (UINT32)abs(vih2->bmiHeader.biHeight);
+                        cfps = (vih2->AvgTimePerFrame > 0) ? 10000000.0 / vih2->AvgTimePerFrame : 0;
+                    } else {
+                        DeleteMediaType(pmt);
+                        continue;
+                    }
 
-                        if (cw == impl_->desiredW && ch == impl_->desiredH) {
-                            double fpsDiff = impl_->desiredFps > 0
-                                ? std::abs(cfps - impl_->desiredFps) : 0;
-                            if (!bestMT || fpsDiff < bestFpsDiff) {
-                                if (bestMT) DeleteMediaType(bestMT);
-                                bestMT = pmt;
-                                bestFpsDiff = fpsDiff;
-                                continue;
-                            }
+                    if (cw == impl_->desiredW && ch == impl_->desiredH) {
+                        double fpsDiff = impl_->desiredFps > 0
+                            ? std::abs(cfps - impl_->desiredFps) : 0;
+                        if (!bestMT || fpsDiff < bestFpsDiff) {
+                            if (bestMT) DeleteMediaType(bestMT);
+                            bestMT = pmt;
+                            bestFpsDiff = fpsDiff;
+                            continue;
                         }
                     }
                     DeleteMediaType(pmt);
@@ -601,22 +613,43 @@ int DSCapture::Open(int deviceIndex) {
             return;
         }
 
-        // --- Get negotiated format ---
+        // --- Get negotiated format (supports VideoInfo and VideoInfo2) ---
         AM_MEDIA_TYPE connMT = {};
         hr = impl_->sampleGrabber->GetConnectedMediaType(&connMT);
-        if (SUCCEEDED(hr) && connMT.formattype == FORMAT_VideoInfo && connMT.pbFormat) {
-            VIDEOINFOHEADER* vih = (VIDEOINFOHEADER*)connMT.pbFormat;
-            width_  = vih->bmiHeader.biWidth;
-            height_ = (UINT32)abs(vih->bmiHeader.biHeight);
-            impl_->bottomUp = (vih->bmiHeader.biHeight > 0);
-            impl_->stride   = ((width_ * 3 + 3) & ~3);
-            if (vih->AvgTimePerFrame > 0)
-                fps_ = 10000000.0 / vih->AvgTimePerFrame;
-            fprintf(stderr, "DSCapture: Format %ux%u, stride=%ld, fps=%.1f, bottomUp=%d\n",
-                    width_, height_, impl_->stride, fps_, impl_->bottomUp);
+        if (SUCCEEDED(hr) && connMT.pbFormat) {
+            UINT32 w = 0, h = 0;
+            LONG   stride = 0;
+            bool   bottomUp = false;
+            double connFps = 0;
+            if (connMT.formattype == FORMAT_VideoInfo) {
+                VIDEOINFOHEADER* vih = (VIDEOINFOHEADER*)connMT.pbFormat;
+                w        = vih->bmiHeader.biWidth;
+                h        = (UINT32)abs(vih->bmiHeader.biHeight);
+                bottomUp = (vih->bmiHeader.biHeight > 0);
+                stride   = ((w * 3 + 3) & ~3);
+                connFps  = (vih->AvgTimePerFrame > 0) ? 10000000.0 / vih->AvgTimePerFrame : 0;
+            } else if (connMT.formattype == FORMAT_VideoInfo2) {
+                VIDEOINFOHEADER2* vih2 = (VIDEOINFOHEADER2*)connMT.pbFormat;
+                w        = vih2->bmiHeader.biWidth;
+                h        = (UINT32)abs(vih2->bmiHeader.biHeight);
+                bottomUp = (vih2->bmiHeader.biHeight > 0);
+                stride   = ((w * 3 + 3) & ~3);
+                connFps  = (vih2->AvgTimePerFrame > 0) ? 10000000.0 / vih2->AvgTimePerFrame : 0;
+            }
+            if (w > 0 && h > 0) {
+                width_          = w;
+                height_         = h;
+                impl_->bottomUp = bottomUp;
+                impl_->stride   = stride;
+                if (connFps > 0) fps_ = connFps;
+                fprintf(stderr, "DSCapture: Format %ux%u, stride=%ld, fps=%.1f, bottomUp=%d\n",
+                        width_, height_, impl_->stride, fps_, impl_->bottomUp);
+            } else {
+                fprintf(stderr, "DSCapture: WARNING - format type recognised but dimensions are zero\n");
+            }
             FreeMediaType(connMT);
         } else {
-            fprintf(stderr, "DSCapture: WARNING — could not determine format\n");
+            fprintf(stderr, "DSCapture: WARNING - could not determine format\n");
             width_  = 640;
             height_ = 480;
             impl_->stride = ((width_ * 3 + 3) & ~3);
@@ -729,21 +762,36 @@ std::vector<MFFormat> DSCapture::GetSupportedFormats() const {
         hr = impl_->streamConfig->GetStreamCaps(i, &pmt, sccBuf.data());
         if (FAILED(hr) || !pmt) continue;
 
-        if (pmt->formattype == FORMAT_VideoInfo && pmt->pbFormat) {
-            VIDEOINFOHEADER* vih = (VIDEOINFOHEADER*)pmt->pbFormat;
-            MFFormat fmt;
-            fmt.width  = vih->bmiHeader.biWidth;
-            fmt.height = (UINT32)abs(vih->bmiHeader.biHeight);
-            if (vih->AvgTimePerFrame > 0) {
-                fmt.fpsNumerator   = (UINT32)std::round(10000000.0 / vih->AvgTimePerFrame);
-                fmt.fpsDenominator = 1;
-            } else {
-                fmt.fpsNumerator   = 0;
-                fmt.fpsDenominator = 1;
+        if (pmt->pbFormat) {
+            UINT32 fw = 0, fh = 0;
+            LONGLONG avgTime = 0;
+            GUID subtype = pmt->subtype;
+            if (pmt->formattype == FORMAT_VideoInfo) {
+                VIDEOINFOHEADER* vih = (VIDEOINFOHEADER*)pmt->pbFormat;
+                fw = vih->bmiHeader.biWidth;
+                fh = (UINT32)abs(vih->bmiHeader.biHeight);
+                avgTime = vih->AvgTimePerFrame;
+            } else if (pmt->formattype == FORMAT_VideoInfo2) {
+                VIDEOINFOHEADER2* vih2 = (VIDEOINFOHEADER2*)pmt->pbFormat;
+                fw = vih2->bmiHeader.biWidth;
+                fh = (UINT32)abs(vih2->bmiHeader.biHeight);
+                avgTime = vih2->AvgTimePerFrame;
             }
-            fmt.subtype     = pmt->subtype;
-            fmt.nativeIndex = (UINT32)i;
-            formats.push_back(fmt);
+            if (fw > 0 && fh > 0) {
+                MFFormat fmt;
+                fmt.width  = fw;
+                fmt.height = fh;
+                if (avgTime > 0) {
+                    fmt.fpsNumerator   = (UINT32)std::round(10000000.0 / avgTime);
+                    fmt.fpsDenominator = 1;
+                } else {
+                    fmt.fpsNumerator   = 0;
+                    fmt.fpsDenominator = 1;
+                }
+                fmt.subtype     = subtype;
+                fmt.nativeIndex = (UINT32)i;
+                formats.push_back(fmt);
+            }
         }
         DeleteMediaType(pmt);
     }
@@ -877,6 +925,7 @@ std::vector<UVCControl> DSCapture::EnumerateControls() {
                 ctrl.capsFlags = caps;
                 ctrl.isCamera  = false;
                 ctrl.property  = p.prop;
+                ctrl.readOnly  = !(caps & VideoProcAmp_Flags_Manual);
                 controls.push_back(ctrl);
             }
         }
@@ -906,6 +955,7 @@ std::vector<UVCControl> DSCapture::EnumerateControls() {
                 ctrl.capsFlags = caps;
                 ctrl.isCamera  = true;
                 ctrl.property  = p.prop;
+                ctrl.readOnly  = !(caps & CameraControl_Flags_Manual);
                 controls.push_back(ctrl);
             }
         }
@@ -1017,6 +1067,14 @@ double DSCapture::GetExposure() const {
         exposureMs_ = std::pow(2.0, dsVal) * 1000.0;
     }
     return exposureMs_;
+}
+
+bool DSCapture::SupportsManualExposure() const {
+    if (!impl_ || !impl_->cameraControl) return false;
+    long minV, maxV, step, def, caps;
+    HRESULT hr = impl_->cameraControl->GetRange(CameraControl_Exposure,
+                                                &minV, &maxV, &step, &def, &caps);
+    return SUCCEEDED(hr) && (caps & CameraControl_Flags_Manual);
 }
 
 // ============================================================================

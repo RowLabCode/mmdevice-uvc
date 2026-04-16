@@ -204,7 +204,12 @@ int CIPUCamera::Initialize() {
         }
     }
 
-    int ret = capture_.Open(idx);
+    // Use the OS-level device index stored in MFDeviceInfo::index.
+    // deviceIdx_ is a position in the filtered (non-USB) device list;
+    // DSCapture::Open() enumerates the full DirectShow device list, so we
+    // must pass the original enumeration index, not the filtered position.
+    capture_.Close(); // defensive: ensure clean state if previous shutdown was incomplete
+    int ret = capture_.Open(deviceList_[idx].index);
     if (ret != 0)
         return IPU_ERR_CAMERA_OPEN;
 
@@ -271,9 +276,18 @@ int CIPUCamera::Initialize() {
     std::vector<std::string> binValues = {"1"};
     SetAllowedValues(MM::g_Keyword_Binning, binValues);
 
-    // Exposure
-    CreateFloatProperty(MM::g_Keyword_Exposure, capture_.GetExposure(), false);
-    SetPropertyLimits(MM::g_Keyword_Exposure, 0.01, 10000.0);
+    // Exposure — probe hardware to decide if manual control is actually supported.
+    // If the driver only supports auto mode, manual Set() calls are silently
+    // ignored; mark the property read-only so the UI disables it.
+    {
+        bool manualExp = capture_.SupportsManualExposure();
+        err = CreatePropertyWithHandler(MM::g_Keyword_Exposure,
+            std::to_string(capture_.GetExposure()).c_str(),
+            MM::Float, !manualExp, &CIPUCamera::OnExposure);
+        if (err != DEVICE_OK) return err;
+        if (manualExp)
+            SetPropertyLimits(MM::g_Keyword_Exposure, 0.01, 10000.0);
+    }
 
     // --- Standard UVC controls ---
     PopulateUVCControls();
@@ -504,6 +518,17 @@ int CIPUCamera::OnBinning(MM::PropertyBase* pProp, MM::ActionType eAct) {
     return DEVICE_OK;
 }
 
+int CIPUCamera::OnExposure(MM::PropertyBase* pProp, MM::ActionType eAct) {
+    if (eAct == MM::BeforeGet) {
+        pProp->Set(capture_.GetExposure());
+    } else if (eAct == MM::AfterSet) {
+        double val;
+        pProp->Get(val);
+        capture_.SetExposure(val);
+    }
+    return DEVICE_OK;
+}
+
 int CIPUCamera::OnFrameRate(MM::PropertyBase* pProp, MM::ActionType eAct) {
     if (eAct == MM::BeforeGet) {
         pProp->Set(capture_.GetFrameRate());
@@ -649,26 +674,34 @@ int CIPUCamera::OnXUControl(MM::PropertyBase* pProp, MM::ActionType eAct) {
 // ============================================================================
 
 void CIPUCamera::PopulateDeviceList() {
-    deviceList_ = DSCapture::EnumerateDevices();
+    auto allDevices = DSCapture::EnumerateDevices();
 
-    if (!deviceList_.empty()) {
-        std::vector<std::string> names;
-        for (const auto& dev : deviceList_)
-            names.push_back(WtoA(dev.friendlyName));
-        SetAllowedValues(g_Prop_Device, names);
-
-        // Auto-select first non-USB (MIPI) camera if available
-        deviceIndex_ = 0;
-        for (int i = 0; i < (int)deviceList_.size(); i++) {
-            const auto& link = deviceList_[i].symbolicLink;
-            if (link.find(L"USB#") == std::wstring::npos &&
-                link.find(L"usb#") == std::wstring::npos) {
-                deviceIndex_ = i;
-                break;
-            }
-        }
-        SetProperty(g_Prop_Device, names[deviceIndex_].c_str());
+    // Keep only non-USB cameras (Intel MIPI / IPU connected via ACPI/PCIe).
+    // Standard USB webcams work via UVCCamera; listing them here confuses
+    // users and they will not function correctly through the DirectShow
+    // Intel-IPU path used by this driver.
+    deviceList_.clear();
+    for (const auto& dev : allDevices) {
+        const auto& link = dev.symbolicLink;
+        bool isUSB = (link.find(L"USB#") != std::wstring::npos ||
+                      link.find(L"usb#") != std::wstring::npos);
+        if (!isUSB)
+            deviceList_.push_back(dev);
     }
+
+    if (deviceList_.empty()) {
+        // No MIPI cameras found — this device adapter is not useful on this
+        // machine, but avoid crashing: leave the allowed-values list empty.
+        return;
+    }
+
+    std::vector<std::string> names;
+    for (const auto& dev : deviceList_)
+        names.push_back(WtoA(dev.friendlyName));
+    SetAllowedValues(g_Prop_Device, names);
+
+    deviceIndex_ = 0;
+    SetProperty(g_Prop_Device, names[0].c_str());
 }
 
 void CIPUCamera::PopulateResolutions() {
@@ -755,8 +788,8 @@ void CIPUCamera::PopulateUVCControls() {
         }
         int err = CreatePropertyWithHandler(propName.c_str(),
             std::to_string(initVal).c_str(),
-            MM::Integer, false, &CIPUCamera::OnUVCControl);
-        if (err == DEVICE_OK)
+            MM::Integer, ctrl.readOnly, &CIPUCamera::OnUVCControl);
+        if (err == DEVICE_OK && !ctrl.readOnly)
             SetPropertyLimits(propName.c_str(), (double)ctrl.min, (double)ctrl.max);
 
         if (ctrl.capsFlags & (VideoProcAmp_Flags_Auto | CameraControl_Flags_Auto)) {

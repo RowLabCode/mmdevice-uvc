@@ -66,6 +66,7 @@ public:
     int OnResolution(MM::PropertyBase* pProp, MM::ActionType eAct);
     int OnPixelType(MM::PropertyBase* pProp, MM::ActionType eAct);
     int OnBinning(MM::PropertyBase* pProp, MM::ActionType eAct);
+    int OnExposure(MM::PropertyBase* pProp, MM::ActionType eAct);
     int OnUVCControl(MM::PropertyBase* pProp, MM::ActionType eAct);
 
 private:
