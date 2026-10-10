@@ -6,6 +6,7 @@
 #include "DeviceBase.h"
 #include "DSCapture.h"
 #include "DeviceThreads.h"
+#include "CameraActivityMonitor.h"
 
 #include <string>
 #include <vector>
@@ -64,6 +65,7 @@ public:
 
     // --- Property handlers ---
     int OnDevice(MM::PropertyBase* pProp, MM::ActionType eAct);
+    int OnCameraUsage(MM::PropertyBase* pProp, MM::ActionType eAct);
     int OnResolution(MM::PropertyBase* pProp, MM::ActionType eAct);
     int OnPixelType(MM::PropertyBase* pProp, MM::ActionType eAct);
     int OnBinning(MM::PropertyBase* pProp, MM::ActionType eAct);
@@ -78,6 +80,7 @@ private:
     int  InsertImage();
     int  ResizeImageBuffer();
     void PopulateDeviceList();
+    void RefreshDeviceChoices();
     void PopulateResolutions();
     void PopulateFrameRates();
     void PopulateUVCControls();
@@ -87,6 +90,8 @@ private:
 
     DSCapture               capture_;
     std::vector<MFDeviceInfo> deviceList_;
+    CameraActivityMonitor activityMonitor_;
+    std::wstring claimedDeviceKey_;
     std::vector<UVCControl>   uvcControls_;
     std::vector<XUControl>    xuControls_;
 

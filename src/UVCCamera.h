@@ -4,6 +4,7 @@
 #include "DeviceBase.h"
 #include "MFCapture.h"
 #include "DeviceThreads.h"
+#include "CameraActivityMonitor.h"
 
 #include <string>
 #include <vector>
@@ -63,6 +64,7 @@ public:
 
     // --- Property handlers (OnXxx callbacks) ---
     int OnDevice(MM::PropertyBase* pProp, MM::ActionType eAct);
+    int OnCameraUsage(MM::PropertyBase* pProp, MM::ActionType eAct);
     int OnResolution(MM::PropertyBase* pProp, MM::ActionType eAct);
     int OnPixelType(MM::PropertyBase* pProp, MM::ActionType eAct);
     int OnBinning(MM::PropertyBase* pProp, MM::ActionType eAct);
@@ -75,12 +77,15 @@ private:
     int  InsertImage();
     int  ResizeImageBuffer();
     void PopulateDeviceList();
+    void RefreshDeviceChoices();
     void PopulateResolutions();
     void PopulateUVCControls();
     void FlipImageVertically(unsigned char* buf, unsigned w, unsigned h, unsigned bpp);
 
     MFCapture              capture_;
     std::vector<MFDeviceInfo> deviceList_;
+    CameraActivityMonitor activityMonitor_;
+    std::wstring claimedDeviceKey_;
     std::vector<UVCControl>   uvcControls_;
 
     // Image buffer (for snap)

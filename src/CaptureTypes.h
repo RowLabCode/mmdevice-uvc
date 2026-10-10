@@ -19,6 +19,7 @@
 struct MFDeviceInfo {
     std::wstring friendlyName;
     std::wstring symbolicLink;   // also used for WinRT device IDs
+    std::wstring deviceId;       // physical identity fallback for capture backends
     int          index;          // zero-based enumeration order
 };
 

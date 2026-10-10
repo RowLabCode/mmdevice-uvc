@@ -2,6 +2,7 @@
 #include "UVCCamera.h"
 #include "IPUCamera.h"
 #include "ModuleInterface.h"
+#include "CameraClaimRegistry.h"
 
 #include <sstream>
 #include <algorithm>
@@ -32,6 +33,7 @@ static const char* g_Prop_PixelType    = "PixelType";
 #define ERR_FORMAT_FAILED     102
 #define ERR_SNAP_FAILED       103
 #define ERR_SEQ_RUNNING       104
+#define ERR_CAMERA_IN_USE     105
 
 // ============================================================================
 // Module interface
@@ -155,6 +157,7 @@ int SequenceThread::svc() {
 CUVCCamera::CUVCCamera() {
     // Pre-init properties
     InitializeDefaultErrorMessages();
+    SetErrorText(ERR_CAMERA_IN_USE, "Selected camera is already in use by another UVCCamera driver instance or worker process");
 
     SetErrorText(ERR_NO_CAMERAS,         "No UVC cameras found");
     SetErrorText(ERR_CAMERA_OPEN_FAILED, "Failed to open camera");
@@ -168,6 +171,8 @@ CUVCCamera::CUVCCamera() {
 
     // Populate device list for pre-init
     PopulateDeviceList();
+    CreatePropertyWithHandler("CameraUsage", "Checking Windows activity", MM::String, true,
+        &CUVCCamera::OnCameraUsage, true);
 
     seqThread_ = new SequenceThread(this);
 }
@@ -177,6 +182,7 @@ CUVCCamera::~CUVCCamera() {
         seqThread_->Stop();
         seqThread_->wait();
         delete seqThread_;
+        seqThread_ = nullptr;
     }
     Shutdown();
 }
@@ -193,16 +199,29 @@ int CUVCCamera::Initialize() {
         return ERR_NO_CAMERAS;
 
     int idx = deviceIndex_;
-    if (idx < 0 || idx >= (int)deviceList_.size())
-        idx = 0;
-
-    // Use the OS-level device index stored in MFDeviceInfo::index.
-    // deviceIndex_ is a position in deviceList_; MFCapture::Open() re-enumerates
-    // via MFEnumDeviceSources, so pass the original index for correctness.
-    capture_.Close(); // defensive: ensure clean state if previous shutdown was incomplete
-    int ret = capture_.Open(deviceList_[idx].index);
-    if (ret != 0)
+    if (idx < 0 || idx >= static_cast<int>(deviceList_.size())) return ERR_CAMERA_IN_USE;
+    const auto& device = deviceList_[idx];
+    const auto claimKey = MakeCameraClaimKey(device);
+    if (IsCameraDeviceClaimed(claimKey, this)) return ERR_CAMERA_IN_USE;
+    capture_.Close();
+    ReleaseClaimedCameraDevice(claimedDeviceKey_, this);
+    claimedDeviceKey_.clear();
+    if (!TryClaimCameraDevice(claimKey, this)) return ERR_CAMERA_IN_USE;
+    int ret = device.symbolicLink.empty() ? capture_.Open(device.index) : capture_.Open(device.symbolicLink);
+    if (ret != 0) {
+        capture_.Close();
+        ReleaseClaimedCameraDevice(claimKey, this);
+        std::string message = "Failed to open selected camera. It may be in use, disconnected, "
+                              "or blocked by Windows camera permissions. " + activityMonitor_.Status(device);
+        SetErrorText(ERR_CAMERA_OPEN_FAILED, message.c_str());
         return ERR_CAMERA_OPEN_FAILED;
+    }
+    claimedDeviceKey_ = claimKey;
+    struct InitializationCleanup {
+        CUVCCamera* camera;
+        bool* initialized;
+        ~InitializationCleanup() { if (!*initialized) camera->Shutdown(); }
+    } cleanup{this, &initialized_};
 
     // Get initial format info
     imgWidth_  = capture_.GetWidth();
@@ -281,9 +300,11 @@ int CUVCCamera::Initialize() {
 }
 
 int CUVCCamera::Shutdown() {
-    if (!initialized_) return DEVICE_OK;
+    // Failed initialization may still own a capture and a process claim.
     StopSequenceAcquisition();
     capture_.Close();
+    ReleaseClaimedCameraDevice(claimedDeviceKey_, this);
+    claimedDeviceKey_.clear();
     initialized_ = false;
     return DEVICE_OK;
 }
@@ -435,23 +456,49 @@ int CUVCCamera::InsertImage() {
 // Property handlers
 // ============================================================================
 
+void CUVCCamera::RefreshDeviceChoices() {
+    std::vector<std::string> names;
+    for (const auto& dev : deviceList_) {
+        if (!IsCameraDeviceClaimed(MakeCameraClaimKey(dev), this))
+            names.push_back(WtoA(dev.friendlyName));
+    }
+    SetAllowedValues(g_Prop_Device, names);
+}
+
+int CUVCCamera::OnCameraUsage(MM::PropertyBase* property, MM::ActionType action) {
+    if (action == MM::BeforeGet) {
+        std::string usage;
+        for (size_t i = 0; i < deviceList_.size(); ++i) {
+            if (deviceIndex_ >= 0 && i != static_cast<size_t>(deviceIndex_)) continue;
+            if (!usage.empty()) usage += "; ";
+            const auto& dev = deviceList_[i];
+            usage += WtoA(dev.friendlyName) + ": ";
+            usage += IsCameraDeviceClaimed(MakeCameraClaimKey(dev), this)
+                ? "Already in use by another UVCCamera driver instance"
+                : activityMonitor_.Status(dev);
+        }
+        property->Set(usage.empty() ? "No cameras found" : usage.c_str());
+    }
+    return DEVICE_OK;
+}
+
 int CUVCCamera::OnDevice(MM::PropertyBase* pProp, MM::ActionType eAct) {
     if (eAct == MM::BeforeGet) {
-        if (deviceIndex_ >= 0 && deviceIndex_ < (int)deviceList_.size()) {
-            std::string name = WtoA(deviceList_[deviceIndex_].friendlyName);
-            pProp->Set(name.c_str());
-        }
+        RefreshDeviceChoices();
+        if (deviceIndex_ >= 0 && deviceIndex_ < static_cast<int>(deviceList_.size()))
+            pProp->Set(WtoA(deviceList_[deviceIndex_].friendlyName).c_str());
     } else if (eAct == MM::AfterSet) {
-        std::string val;
-        pProp->Get(val);
-        // Find matching device
-        for (int i = 0; i < (int)deviceList_.size(); i++) {
-            std::string name = WtoA(deviceList_[i].friendlyName);
-            if (name == val) {
-                deviceIndex_ = i;
-                break;
-            }
+        std::string value;
+        pProp->Get(value);
+        if (value.empty() && !initialized_) { deviceIndex_ = -1; return DEVICE_OK; }
+        for (size_t i = 0; i < deviceList_.size(); ++i) {
+            if (WtoA(deviceList_[i].friendlyName) != value) continue;
+            if (IsCameraDeviceClaimed(MakeCameraClaimKey(deviceList_[i]), this)) return ERR_CAMERA_IN_USE;
+            if (initialized_ && static_cast<int>(i) != deviceIndex_) return DEVICE_INVALID_PROPERTY_VALUE;
+            deviceIndex_ = static_cast<int>(i);
+            return DEVICE_OK;
         }
+        return DEVICE_INVALID_PROPERTY_VALUE;
     }
     return DEVICE_OK;
 }
@@ -606,17 +653,15 @@ int CUVCCamera::OnUVCControl(MM::PropertyBase* pProp, MM::ActionType eAct) {
 
 void CUVCCamera::PopulateDeviceList() {
     deviceList_ = MFCapture::EnumerateDevices();
-
-    if (!deviceList_.empty()) {
-        std::vector<std::string> deviceNames;
-        for (const auto& dev : deviceList_) {
-            deviceNames.push_back(WtoA(dev.friendlyName));
+    activityMonitor_.Start();
+    RefreshDeviceChoices();
+    deviceIndex_ = -1;
+    for (size_t i = 0; i < deviceList_.size(); ++i) {
+        if (!IsCameraDeviceClaimed(MakeCameraClaimKey(deviceList_[i]), this)) {
+            deviceIndex_ = static_cast<int>(i);
+            SetProperty(g_Prop_Device, WtoA(deviceList_[i].friendlyName).c_str());
+            break;
         }
-        SetAllowedValues(g_Prop_Device, deviceNames);
-
-        // Default to first device
-        deviceIndex_ = 0;
-        SetProperty(g_Prop_Device, deviceNames[0].c_str());
     }
 }
 
