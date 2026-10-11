@@ -91,7 +91,6 @@ private:
     DSCapture               capture_;
     std::vector<MFDeviceInfo> deviceList_;
     CameraActivityMonitor activityMonitor_;
-    std::wstring claimedDeviceKey_;
     std::vector<UVCControl>   uvcControls_;
     std::vector<XUControl>    xuControls_;
 
@@ -108,6 +107,7 @@ private:
     int          deviceIndex_   = -1;
     std::string  resolution_    = "1920x1080";
     std::string  pixelType_     = "8bit RGB";
+    std::wstring claimedDeviceKey_;
     double       frameRate_     = 30.0;
     int          binning_       = 1;
 

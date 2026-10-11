@@ -1,8 +1,8 @@
 // UVCCamera.cpp — Micro-Manager device adapter implementation
 #include "UVCCamera.h"
 #include "IPUCamera.h"
-#include "ModuleInterface.h"
 #include "CameraClaimRegistry.h"
+#include "ModuleInterface.h"
 
 #include <sstream>
 #include <algorithm>
@@ -18,9 +18,172 @@ static std::string WtoA(const std::wstring& ws) {
     return s;
 }
 
+static bool IsUsbSymbolicLink(const std::wstring& symbolicLink) {
+    return symbolicLink.find(L"USB#") != std::wstring::npos ||
+           symbolicLink.find(L"usb#") != std::wstring::npos;
+}
+
+
+std::vector<MFDeviceInfo> AutoCapture::EnumerateDevices(
+    std::vector<CaptureBackendKind>* backends) {
+    std::vector<MFDeviceInfo> devices;
+    if (backends)
+        backends->clear();
+
+    for (const auto& dev : MFCapture::EnumerateDevices()) {
+        if (!IsUsbSymbolicLink(dev.symbolicLink) && dev.deviceId.empty())
+            continue;
+        devices.push_back(dev);
+        if (backends)
+            backends->push_back(CaptureBackendKind::MediaFoundation);
+    }
+
+    for (const auto& dev : DSCapture::EnumerateDevices()) {
+        if (IsUsbSymbolicLink(dev.symbolicLink))
+            continue;
+        devices.push_back(dev);
+        if (backends)
+            backends->push_back(CaptureBackendKind::DirectShow);
+    }
+
+    if (devices.empty()) {
+        for (const auto& dev : MFCapture::EnumerateDevices()) {
+            devices.push_back(dev);
+            if (backends)
+                backends->push_back(CaptureBackendKind::MediaFoundation);
+        }
+    }
+
+    return devices;
+}
+
+int AutoCapture::Open(const MFDeviceInfo& device, CaptureBackendKind backend) {
+    Close();
+    activeBackend_ = backend;
+
+    int ret = (backend == CaptureBackendKind::MediaFoundation)
+        ? (device.symbolicLink.empty() ? mfCapture_.Open(device.index) : mfCapture_.Open(device.symbolicLink))
+        : (device.symbolicLink.empty() ? dsCapture_.Open(device.index) : dsCapture_.Open(device.symbolicLink));
+    isOpen_ = (ret == 0);
+    return ret;
+}
+
+void AutoCapture::Close() {
+    mfCapture_.Close();
+    dsCapture_.Close();
+    isOpen_ = false;
+}
+
+bool AutoCapture::IsOpen() const {
+    return isOpen_ && (UseMediaFoundation() ? mfCapture_.IsOpen() : dsCapture_.IsOpen());
+}
+
+std::vector<MFFormat> AutoCapture::GetSupportedFormats() const {
+    return UseMediaFoundation() ? mfCapture_.GetSupportedFormats() : dsCapture_.GetSupportedFormats();
+}
+
+int AutoCapture::SetFormat(UINT32 width, UINT32 height, double fps, const GUID* preferredSubtype) {
+    return UseMediaFoundation()
+        ? mfCapture_.SetFormat(width, height, fps, preferredSubtype)
+        : dsCapture_.SetFormat(width, height, fps, preferredSubtype);
+}
+
+MFFormat AutoCapture::GetCurrentFormat() const {
+    return UseMediaFoundation() ? mfCapture_.GetCurrentFormat() : dsCapture_.GetCurrentFormat();
+}
+
+std::wstring AutoCapture::GetDeviceId() const {
+    return UseMediaFoundation() ? mfCapture_.GetDeviceId() : dsCapture_.GetDeviceId();
+}
+
+std::string AutoCapture::GetBackendName() const {
+    return UseMediaFoundation() ? mfCapture_.GetBackendName() : dsCapture_.GetBackendName();
+}
+
+std::string AutoCapture::GetOrientationSummary() const {
+    return UseMediaFoundation()
+        ? mfCapture_.GetOrientationSummary()
+        : dsCapture_.GetOrientationSummary();
+}
+
+UINT32 AutoCapture::GetRotationDegrees() const {
+    return UseMediaFoundation() ? mfCapture_.GetRotationDegrees() : 0;
+}
+
+int AutoCapture::SnapImage(unsigned char* buf, size_t bufSize, DWORD timeoutMs) {
+    return UseMediaFoundation()
+        ? mfCapture_.SnapImage(buf, bufSize, timeoutMs)
+        : dsCapture_.SnapImage(buf, bufSize, timeoutMs);
+}
+
+std::vector<UVCControl> AutoCapture::EnumerateControls() {
+    return UseMediaFoundation() ? mfCapture_.EnumerateControls() : dsCapture_.EnumerateControls();
+}
+
+int AutoCapture::GetControlValue(const UVCControl& ctrl, long& value, long& flags) {
+    return UseMediaFoundation()
+        ? mfCapture_.GetControlValue(ctrl, value, flags)
+        : dsCapture_.GetControlValue(ctrl, value, flags);
+}
+
+int AutoCapture::SetControlValue(const UVCControl& ctrl, long value, long flags) {
+    return UseMediaFoundation()
+        ? mfCapture_.SetControlValue(ctrl, value, flags)
+        : dsCapture_.SetControlValue(ctrl, value, flags);
+}
+
+int AutoCapture::SetExposure(double ms) {
+    return UseMediaFoundation() ? mfCapture_.SetExposure(ms) : dsCapture_.SetExposure(ms);
+}
+
+double AutoCapture::GetExposure() const {
+    return UseMediaFoundation() ? mfCapture_.GetExposure() : dsCapture_.GetExposure();
+}
+
+bool AutoCapture::SupportsManualExposure() const {
+    return UseMediaFoundation()
+        ? mfCapture_.SupportsManualExposure()
+        : dsCapture_.SupportsManualExposure();
+}
+
+int AutoCapture::SetROI(unsigned x, unsigned y, unsigned w, unsigned h) {
+    return UseMediaFoundation() ? mfCapture_.SetROI(x, y, w, h) : dsCapture_.SetROI(x, y, w, h);
+}
+
+int AutoCapture::GetROI(unsigned& x, unsigned& y, unsigned& w, unsigned& h) const {
+    return UseMediaFoundation() ? mfCapture_.GetROI(x, y, w, h) : dsCapture_.GetROI(x, y, w, h);
+}
+
+void AutoCapture::ClearROI() {
+    if (UseMediaFoundation())
+        mfCapture_.ClearROI();
+    else
+        dsCapture_.ClearROI();
+}
+
+UINT32 AutoCapture::GetWidth() const {
+    return UseMediaFoundation() ? mfCapture_.GetWidth() : dsCapture_.GetWidth();
+}
+
+UINT32 AutoCapture::GetHeight() const {
+    return UseMediaFoundation() ? mfCapture_.GetHeight() : dsCapture_.GetHeight();
+}
+
+UINT32 AutoCapture::GetBytesPerPixel() const {
+    return UseMediaFoundation() ? mfCapture_.GetBytesPerPixel() : dsCapture_.GetBytesPerPixel();
+}
+
+UINT32 AutoCapture::GetBitDepth() const {
+    return UseMediaFoundation() ? mfCapture_.GetBitDepth() : dsCapture_.GetBitDepth();
+}
+
+UINT32 AutoCapture::GetComponents() const {
+    return UseMediaFoundation() ? mfCapture_.GetComponents() : dsCapture_.GetComponents();
+}
+
 // Device names
 static const char* g_DeviceName   = "UVCCamera";
-static const char* g_Description  = "Media Foundation UVC Camera";
+static const char* g_Description  = "Auto-selecting UVC/IPU Camera";
 
 // Property names
 static const char* g_Prop_Device       = "Device";
@@ -46,13 +209,14 @@ static const char* g_IPUDesc = "Intel IPU6 MIPI Camera (Media Foundation)";
 
 MODULE_API void InitializeModuleData() {
     RegisterDevice(g_DeviceName, MM::CameraDevice, g_Description);
-    RegisterDevice(g_IPUName,    MM::CameraDevice, g_IPUDesc);
 }
 
 MODULE_API MM::Device* CreateDevice(const char* deviceName) {
     if (!deviceName) return nullptr;
     if (strcmp(deviceName, g_DeviceName) == 0)
         return new CUVCCamera();
+    // Keep the legacy IPU-only device name loadable for existing configs,
+    // but do not advertise it as a separate choice for new setups.
     if (strcmp(deviceName, g_IPUName) == 0)
         return new CIPUCamera();
     return nullptr;
@@ -107,8 +271,10 @@ int SequenceThread::svc() {
                 break;
             }
 
-            // Flip the frame vertically (MF delivers bottom-up for SnapImage path)
-            // Actually SnapImage already handles flipping, so skip here
+            camera_->ApplyImageOrientation(
+                frameBuf.data(), camera_->capture_.GetWidth(),
+                camera_->capture_.GetHeight(),
+                camera_->GetImageBytesPerPixel());
 
             // Copy frame to imgBuf_ for InsertImage to use
             {
@@ -157,13 +323,13 @@ int SequenceThread::svc() {
 CUVCCamera::CUVCCamera() {
     // Pre-init properties
     InitializeDefaultErrorMessages();
-    SetErrorText(ERR_CAMERA_IN_USE, "Selected camera is already in use by another UVCCamera driver instance or worker process");
 
-    SetErrorText(ERR_NO_CAMERAS,         "No UVC cameras found");
+    SetErrorText(ERR_NO_CAMERAS,         "No compatible cameras found");
     SetErrorText(ERR_CAMERA_OPEN_FAILED, "Failed to open camera");
     SetErrorText(ERR_FORMAT_FAILED,      "Failed to set camera format");
     SetErrorText(ERR_SNAP_FAILED,        "Failed to capture image");
     SetErrorText(ERR_SEQ_RUNNING,        "Sequence acquisition is running");
+    SetErrorText(ERR_CAMERA_IN_USE,      "Selected camera is already in use by another UVCCamera driver instance or worker process");
 
     // Device selection (pre-init)
     CreatePropertyWithHandler(g_Prop_Device, "", MM::String, false,
@@ -198,40 +364,15 @@ int CUVCCamera::Initialize() {
     if (deviceList_.empty())
         return ERR_NO_CAMERAS;
 
-    int idx = deviceIndex_;
-    if (idx < 0 || idx >= static_cast<int>(deviceList_.size())) return ERR_CAMERA_IN_USE;
-    const auto& device = deviceList_[idx];
-    const auto claimKey = MakeCameraClaimKey(device);
-    if (IsCameraDeviceClaimed(claimKey, this)) return ERR_CAMERA_IN_USE;
-    capture_.Close();
-    ReleaseClaimedCameraDevice(claimedDeviceKey_, this);
-    claimedDeviceKey_.clear();
-    if (!TryClaimCameraDevice(claimKey, this)) return ERR_CAMERA_IN_USE;
-    int ret = device.symbolicLink.empty() ? capture_.Open(device.index) : capture_.Open(device.symbolicLink);
-    if (ret != 0) {
-        capture_.Close();
-        ReleaseClaimedCameraDevice(claimKey, this);
-        std::string message = "Failed to open selected camera. It may be in use, disconnected, "
-                              "or blocked by Windows camera permissions. " + activityMonitor_.Status(device);
-        SetErrorText(ERR_CAMERA_OPEN_FAILED, message.c_str());
-        return ERR_CAMERA_OPEN_FAILED;
-    }
-    claimedDeviceKey_ = claimKey;
+    int openErr = OpenSelectedDevice();
+    if (openErr != DEVICE_OK)
+        return openErr;
+
     struct InitializationCleanup {
         CUVCCamera* camera;
         bool* initialized;
         ~InitializationCleanup() { if (!*initialized) camera->Shutdown(); }
     } cleanup{this, &initialized_};
-
-    // Get initial format info
-    imgWidth_  = capture_.GetWidth();
-    imgHeight_ = capture_.GetHeight();
-    imgBpp_    = capture_.GetBytesPerPixel();
-    imgBitDepth_ = capture_.GetBitDepth();
-    imgComponents_ = capture_.GetComponents();
-
-    // Allocate buffer
-    ResizeImageBuffer();
 
     // --- Create properties ---
 
@@ -245,11 +386,33 @@ int CUVCCamera::Initialize() {
 
     // Camera name info
     std::string camName;
-    if (idx < (int)deviceList_.size()) {
-        camName = WtoA(deviceList_[idx].friendlyName);
+    if (deviceIndex_ >= 0 && deviceIndex_ < (int)deviceList_.size()) {
+        camName = WtoA(deviceList_[deviceIndex_].friendlyName);
     }
     err = CreateStringProperty("CameraName", camName.c_str(), true);
     if (err != DEVICE_OK) return err;
+
+    std::string driverId;
+    if (deviceIndex_ >= 0 && deviceIndex_ < (int)deviceList_.size()) {
+        driverId = WtoA(capture_.GetDeviceId());
+    }
+    if (driverId.empty())
+        driverId = "Unknown";
+    err = CreateStringProperty("DriverVersion", driverId.c_str(), true);
+    if (err != DEVICE_OK) return err;
+    err = CreateStringProperty("CaptureBackend", capture_.GetBackendName().c_str(), true);
+    if (err != DEVICE_OK) return err;
+    err = CreatePropertyWithHandler("CaptureOrientation",
+        capture_.GetOrientationSummary().c_str(), MM::String, true,
+        &CUVCCamera::OnCaptureOrientation);
+    if (err != DEVICE_OK) return err;
+    err = CreatePropertyWithHandler("ImageOrientation", imageOrientation_.c_str(),
+        MM::String, false, &CUVCCamera::OnImageOrientation);
+    if (err != DEVICE_OK) return err;
+    std::vector<std::string> orientationValues = {
+        "Automatic", "Normal", "FlipVertical", "FlipHorizontal", "Rotate180"
+    };
+    SetAllowedValues("ImageOrientation", orientationValues);
 
     // Resolution
     PopulateResolutions();
@@ -295,6 +458,8 @@ int CUVCCamera::Initialize() {
     // --- UVC Controls ---
     PopulateUVCControls();
 
+    SetProperty(MM::g_Keyword_Transpose_Correction, "1");
+
     initialized_ = true;
     return DEVICE_OK;
 }
@@ -322,6 +487,12 @@ int CUVCCamera::SnapImage() {
     if (bufSize == 0) return ERR_SNAP_FAILED;
 
     int ret = capture_.SnapImage(imgBuf_.data(), bufSize, 5000);
+    if (ret == 0) {
+        ApplyImageOrientation(imgBuf_.data(), capture_.GetWidth(),
+                              capture_.GetHeight(), GetImageBytesPerPixel());
+        ApplyTranspose(imgBuf_.data(), GetImageWidth(), GetImageHeight(),
+                       GetImageBytesPerPixel());
+    }
     return (ret == 0) ? DEVICE_OK : ERR_SNAP_FAILED;
 }
 
@@ -330,15 +501,21 @@ const unsigned char* CUVCCamera::GetImageBuffer() {
 }
 
 unsigned CUVCCamera::GetImageWidth() const {
+    const unsigned rotation = EffectiveRotationDegrees();
+    const unsigned raw = (rotation == 90 || rotation == 270)
+        ? capture_.GetHeight() : capture_.GetWidth();
     if (binning_ > 1)
-        return (capture_.GetWidth() / binning_);
-    return capture_.GetWidth();
+        return raw / binning_;
+    return raw;
 }
 
 unsigned CUVCCamera::GetImageHeight() const {
+    const unsigned rotation = EffectiveRotationDegrees();
+    const unsigned raw = (rotation == 90 || rotation == 270)
+        ? capture_.GetWidth() : capture_.GetHeight();
     if (binning_ > 1)
-        return (capture_.GetHeight() / binning_);
-    return capture_.GetHeight();
+        return raw / binning_;
+    return raw;
 }
 
 unsigned CUVCCamera::GetImageBytesPerPixel() const {
@@ -449,12 +626,14 @@ int CUVCCamera::InsertImage() {
     unsigned bpp = GetImageBytesPerPixel();
     unsigned comp = GetNumberOfComponents();
 
+    ApplyTranspose(imgBuf_.data(), w, h, bpp);
     return cb->InsertImage(this, GetImageBuffer(), w, h, bpp, comp);
 }
 
 // ============================================================================
 // Property handlers
 // ============================================================================
+
 
 void CUVCCamera::RefreshDeviceChoices() {
     std::vector<std::string> names;
@@ -485,20 +664,51 @@ int CUVCCamera::OnCameraUsage(MM::PropertyBase* property, MM::ActionType action)
 int CUVCCamera::OnDevice(MM::PropertyBase* pProp, MM::ActionType eAct) {
     if (eAct == MM::BeforeGet) {
         RefreshDeviceChoices();
-        if (deviceIndex_ >= 0 && deviceIndex_ < static_cast<int>(deviceList_.size()))
-            pProp->Set(WtoA(deviceList_[deviceIndex_].friendlyName).c_str());
+        if (deviceIndex_ >= 0 && deviceIndex_ < (int)deviceList_.size()) {
+            std::string name = WtoA(deviceList_[deviceIndex_].friendlyName);
+            pProp->Set(name.c_str());
+        }
     } else if (eAct == MM::AfterSet) {
-        std::string value;
-        pProp->Get(value);
-        if (value.empty() && !initialized_) { deviceIndex_ = -1; return DEVICE_OK; }
-        for (size_t i = 0; i < deviceList_.size(); ++i) {
-            if (WtoA(deviceList_[i].friendlyName) != value) continue;
-            if (IsCameraDeviceClaimed(MakeCameraClaimKey(deviceList_[i]), this)) return ERR_CAMERA_IN_USE;
-            if (initialized_ && static_cast<int>(i) != deviceIndex_) return DEVICE_INVALID_PROPERTY_VALUE;
-            deviceIndex_ = static_cast<int>(i);
+        std::string val;
+        pProp->Get(val);
+        if (val.empty() && !initialized_) { deviceIndex_ = -1; return DEVICE_OK; }
+        int selectedIndex = -1;
+        // Find matching device
+        for (int i = 0; i < (int)deviceList_.size(); i++) {
+            std::string name = WtoA(deviceList_[i].friendlyName);
+            if (name == val) {
+                selectedIndex = i;
+                break;
+            }
+        }
+        if (selectedIndex < 0)
+            return DEVICE_INVALID_PROPERTY_VALUE;
+
+        if (IsCameraDeviceClaimed(MakeCameraClaimKey(deviceList_[selectedIndex]), this))
+            return ERR_CAMERA_IN_USE;
+
+        if (selectedIndex == deviceIndex_)
+            return DEVICE_OK;
+
+        if (!initialized_) {
+            deviceIndex_ = selectedIndex;
             return DEVICE_OK;
         }
-        return DEVICE_INVALID_PROPERTY_VALUE;
+
+        if (IsCapturing())
+            return ERR_SEQ_RUNNING;
+
+        const int previousIndex = deviceIndex_;
+        deviceIndex_ = selectedIndex;
+
+        int reopenErr = OpenSelectedDevice();
+        if (reopenErr != DEVICE_OK) {
+            deviceIndex_ = previousIndex;
+            OpenSelectedDevice(); // best-effort rollback to the previously open camera
+            return reopenErr;
+        }
+
+        RefreshSelectedDeviceProperties();
     }
     return DEVICE_OK;
 }
@@ -652,7 +862,7 @@ int CUVCCamera::OnUVCControl(MM::PropertyBase* pProp, MM::ActionType eAct) {
 // ============================================================================
 
 void CUVCCamera::PopulateDeviceList() {
-    deviceList_ = MFCapture::EnumerateDevices();
+    deviceList_ = AutoCapture::EnumerateDevices(&deviceBackends_);
     activityMonitor_.Start();
     RefreshDeviceChoices();
     deviceIndex_ = -1;
@@ -666,39 +876,7 @@ void CUVCCamera::PopulateDeviceList() {
 }
 
 void CUVCCamera::PopulateResolutions() {
-    auto formats = capture_.GetSupportedFormats();
-
-    // Collect unique resolutions
-    std::vector<std::string> resolutions;
-    for (const auto& f : formats) {
-        std::ostringstream oss;
-        oss << f.width << "x" << f.height;
-        std::string res = oss.str();
-        if (std::find(resolutions.begin(), resolutions.end(), res) == resolutions.end())
-            resolutions.push_back(res);
-    }
-
-    if (resolutions.empty()) {
-        // Driver returned no native media types — warn and fall back to the
-        // current format so the property at least has one selectable value.
-        LogMessage("WARNING: UVCCamera could not enumerate supported resolutions "
-                   "from this camera driver.  The Resolution property will be "
-                   "read-only (only the default format is available).  "
-                   "This is a known limitation of some UVC webcam drivers.", false);
-        std::ostringstream fallback;
-        fallback << capture_.GetWidth() << "x" << capture_.GetHeight();
-        resolutions.push_back(fallback.str());
-    }
-
-    // Sort by total pixels (ascending)
-    std::sort(resolutions.begin(), resolutions.end(),
-        [](const std::string& a, const std::string& b) {
-            auto parse = [](const std::string& s) -> long {
-                size_t x = s.find('x');
-                return std::stol(s.substr(0, x)) * std::stol(s.substr(x + 1));
-            };
-            return parse(a) < parse(b);
-        });
+    std::vector<std::string> resolutions = CollectResolutionChoices();
 
     // Current resolution
     std::ostringstream cur;
@@ -710,6 +888,108 @@ void CUVCCamera::PopulateResolutions() {
     if (err == DEVICE_OK && !resolutions.empty()) {
         SetAllowedValues(g_Prop_Resolution, resolutions);
     }
+}
+
+int CUVCCamera::OpenSelectedDevice() {
+    if (deviceList_.empty()) return ERR_NO_CAMERAS;
+    if (deviceIndex_ < 0 || deviceIndex_ >= static_cast<int>(deviceList_.size()))
+        return ERR_CAMERA_IN_USE;
+    if (deviceBackends_.size() != deviceList_.size()) return ERR_CAMERA_OPEN_FAILED;
+
+    const auto& device = deviceList_[deviceIndex_];
+    const std::wstring claimKey = MakeCameraClaimKey(device);
+    // Check before closing the old camera during a device switch.
+    if (IsCameraDeviceClaimed(claimKey, this)) return ERR_CAMERA_IN_USE;
+    capture_.Close();
+    ReleaseClaimedCameraDevice(claimedDeviceKey_, this);
+    claimedDeviceKey_.clear();
+    if (!TryClaimCameraDevice(claimKey, this)) return ERR_CAMERA_IN_USE;
+    int ret = capture_.Open(device, deviceBackends_[deviceIndex_]);
+    if (ret != 0) {
+        capture_.Close();
+        ReleaseClaimedCameraDevice(claimKey, this);
+        std::string message = "Failed to open selected camera. It may be in use, disconnected, "
+                              "or blocked by Windows camera permissions. " + activityMonitor_.Status(device);
+        SetErrorText(ERR_CAMERA_OPEN_FAILED, message.c_str());
+        return ERR_CAMERA_OPEN_FAILED;
+    }
+    claimedDeviceKey_ = claimKey;
+    RefreshImageStateFromCapture();
+    return DEVICE_OK;
+}
+
+void CUVCCamera::RefreshImageStateFromCapture() {
+    imgWidth_ = capture_.GetWidth();
+    imgHeight_ = capture_.GetHeight();
+    imgBpp_ = capture_.GetBytesPerPixel();
+    imgBitDepth_ = capture_.GetBitDepth();
+    imgComponents_ = capture_.GetComponents();
+
+    if (imgBpp_ == 3)
+        pixelType_ = "8bit RGB";
+    else if (imgBpp_ == 4)
+        pixelType_ = "32bit RGBA";
+    else
+        pixelType_ = "8bit Mono";
+
+    ResizeImageBuffer();
+}
+
+std::vector<std::string> CUVCCamera::CollectResolutionChoices() const {
+    auto formats = capture_.GetSupportedFormats();
+
+    std::vector<std::string> resolutions;
+    for (const auto& f : formats) {
+        std::ostringstream oss;
+        oss << f.width << "x" << f.height;
+        std::string res = oss.str();
+        if (std::find(resolutions.begin(), resolutions.end(), res) == resolutions.end())
+            resolutions.push_back(res);
+    }
+
+    if (resolutions.empty()) {
+        std::ostringstream fallback;
+        fallback << capture_.GetWidth() << "x" << capture_.GetHeight();
+        resolutions.push_back(fallback.str());
+    }
+
+    std::sort(resolutions.begin(), resolutions.end(),
+        [](const std::string& a, const std::string& b) {
+            auto parse = [](const std::string& s) -> long {
+                size_t x = s.find('x');
+                return std::stol(s.substr(0, x)) * std::stol(s.substr(x + 1));
+            };
+            return parse(a) < parse(b);
+        });
+
+    return resolutions;
+}
+
+void CUVCCamera::RefreshSelectedDeviceProperties() {
+    if (deviceIndex_ < 0 || deviceIndex_ >= (int)deviceList_.size())
+        return;
+
+    const std::string actualDevice = WtoA(deviceList_[deviceIndex_].friendlyName);
+    SetProperty(g_Prop_Device, actualDevice.c_str());
+    UpdateProperty(g_Prop_Device);
+    SetProperty("CameraName", actualDevice.c_str());
+
+    std::string driverId = WtoA(capture_.GetDeviceId());
+    if (driverId.empty())
+        driverId = "Unknown";
+    SetProperty("DriverVersion", driverId.c_str());
+
+    std::vector<std::string> resolutions = CollectResolutionChoices();
+    if (!resolutions.empty())
+        SetAllowedValues(g_Prop_Resolution, resolutions);
+
+    UpdateProperty(g_Prop_Resolution);
+
+    std::vector<std::string> pixTypes;
+    pixTypes.push_back(pixelType_);
+    SetAllowedValues(g_Prop_PixelType, pixTypes);
+    UpdateProperty(g_Prop_PixelType);
+    UpdateProperty(MM::g_Keyword_Exposure);
 }
 
 void CUVCCamera::PopulateUVCControls() {
@@ -754,16 +1034,140 @@ int CUVCCamera::ResizeImageBuffer() {
     return DEVICE_OK;
 }
 
-void CUVCCamera::FlipImageVertically(unsigned char* buf,
+int CUVCCamera::OnImageOrientation(
+    MM::PropertyBase* pProp, MM::ActionType eAct)
+{
+    if (eAct == MM::BeforeGet) {
+        pProp->Set(imageOrientation_.c_str());
+    } else if (eAct == MM::AfterSet) {
+        if (IsCapturing()) return ERR_SEQ_RUNNING;
+        pProp->Get(imageOrientation_);
+        ResizeImageBuffer();
+        OnPropertiesChanged();
+    }
+    return DEVICE_OK;
+}
+
+int CUVCCamera::OnCaptureOrientation(
+    MM::PropertyBase* pProp, MM::ActionType eAct)
+{
+    if (eAct == MM::BeforeGet)
+        pProp->Set(capture_.GetOrientationSummary().c_str());
+    return DEVICE_OK;
+}
+
+unsigned CUVCCamera::EffectiveRotationDegrees() const {
+    if (imageOrientation_ == "Automatic")
+        return capture_.GetRotationDegrees();
+    if (imageOrientation_ == "Rotate180")
+        return 180;
+    return 0;
+}
+
+void CUVCCamera::ApplyImageOrientation(unsigned char* buf,
     unsigned w, unsigned h, unsigned bpp)
 {
-    unsigned stride = w * bpp;
-    std::vector<unsigned char> row(stride);
-    for (unsigned i = 0; i < h / 2; i++) {
-        unsigned char* top = buf + i * stride;
-        unsigned char* bot = buf + (h - 1 - i) * stride;
-        memcpy(row.data(), top, stride);
-        memcpy(top, bot, stride);
-        memcpy(bot, row.data(), stride);
+    if (!buf || w == 0 || h == 0 || bpp == 0)
+        return;
+
+    const unsigned rotation = EffectiveRotationDegrees();
+    if (rotation == 90 || rotation == 180 || rotation == 270) {
+        const size_t pixelCount = static_cast<size_t>(w) * h;
+        std::vector<unsigned char> source(buf, buf + pixelCount * bpp);
+        const unsigned dstW = (rotation == 90 || rotation == 270) ? h : w;
+
+        for (unsigned y = 0; y < h; ++y) {
+            for (unsigned x = 0; x < w; ++x) {
+                unsigned dstX = x;
+                unsigned dstY = y;
+                if (rotation == 90) {
+                    dstX = h - 1 - y;
+                    dstY = x;
+                } else if (rotation == 180) {
+                    dstX = w - 1 - x;
+                    dstY = h - 1 - y;
+                } else {
+                    dstX = y;
+                    dstY = w - 1 - x;
+                }
+                memcpy(
+                    buf + (static_cast<size_t>(dstY) * dstW + dstX) * bpp,
+                    source.data() + (static_cast<size_t>(y) * w + x) * bpp,
+                    bpp);
+            }
+        }
+    }
+
+    const bool flipVertical = imageOrientation_ == "FlipVertical";
+    const bool flipHorizontal = imageOrientation_ == "FlipHorizontal";
+    if (!flipVertical && !flipHorizontal)
+        return;
+
+    const unsigned outW = (rotation == 90 || rotation == 270) ? h : w;
+    const unsigned outH = (rotation == 90 || rotation == 270) ? w : h;
+    const unsigned stride = outW * bpp;
+    if (flipVertical) {
+        std::vector<unsigned char> row(stride);
+        for (unsigned y = 0; y < outH / 2; ++y) {
+            unsigned char* top = buf + static_cast<size_t>(y) * stride;
+            unsigned char* bottom =
+                buf + static_cast<size_t>(outH - 1 - y) * stride;
+            memcpy(row.data(), top, stride);
+            memcpy(top, bottom, stride);
+            memcpy(bottom, row.data(), stride);
+        }
+    }
+    if (flipHorizontal) {
+        std::vector<unsigned char> pixel(bpp);
+        for (unsigned y = 0; y < outH; ++y) {
+            unsigned char* row = buf + static_cast<size_t>(y) * stride;
+            for (unsigned x = 0; x < outW / 2; ++x) {
+                unsigned char* left = row + static_cast<size_t>(x) * bpp;
+                unsigned char* right =
+                    row + static_cast<size_t>(outW - 1 - x) * bpp;
+                memcpy(pixel.data(), left, bpp);
+                memcpy(left, right, bpp);
+                memcpy(right, pixel.data(), bpp);
+            }
+        }
+    }
+}
+
+void CUVCCamera::ApplyTranspose(unsigned char* buf,
+    unsigned w, unsigned h, unsigned bpp)
+{
+    char valX[8] = "0", valY[8] = "0";
+    GetProperty(MM::g_Keyword_Transpose_MirrorX, valX);
+    GetProperty(MM::g_Keyword_Transpose_MirrorY, valY);
+    const bool mirrorX = (valX[0] == '1');
+    const bool mirrorY = (valY[0] == '1');
+
+    if (!mirrorX && !mirrorY) return;
+
+    const unsigned stride = w * bpp;
+
+    if (mirrorY) {
+        std::vector<unsigned char> row(stride);
+        for (unsigned i = 0; i < h / 2; i++) {
+            unsigned char* top = buf + i * stride;
+            unsigned char* bot = buf + (h - 1 - i) * stride;
+            memcpy(row.data(), top, stride);
+            memcpy(top, bot, stride);
+            memcpy(bot, row.data(), stride);
+        }
+    }
+
+    if (mirrorX) {
+        std::vector<unsigned char> px(bpp);
+        for (unsigned r = 0; r < h; r++) {
+            unsigned char* row = buf + r * stride;
+            for (unsigned c = 0; c < w / 2; c++) {
+                unsigned char* left  = row + c * bpp;
+                unsigned char* right = row + (w - 1 - c) * bpp;
+                memcpy(px.data(), left, bpp);
+                memcpy(left, right, bpp);
+                memcpy(right, px.data(), bpp);
+            }
+        }
     }
 }

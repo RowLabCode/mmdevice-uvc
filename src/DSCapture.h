@@ -79,6 +79,11 @@ public:
     UINT32 GetComponents() const { return components_; }
     double GetFrameRate() const;
 
+    // --- Device metadata ---
+    std::wstring GetDeviceId() const;
+    std::string GetBackendName() const;
+    std::string GetOrientationSummary() const;
+
 private:
     friend class DSGrabberCB;
     void OnFrame(const unsigned char* data, long len);
@@ -110,6 +115,10 @@ private:
     FrameCallback     frameCallback_;
 
     mutable std::mutex mutex_;
+
+    std::wstring deviceId_;
+    bool bottomUp_ = true;
+    LONG signedStride_ = 0;
 
     // --- STA thread: all DirectShow COM objects live in this apartment ---
     void _RunOnSTAThread(std::function<void()> fn);

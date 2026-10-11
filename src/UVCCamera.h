@@ -3,6 +3,7 @@
 
 #include "DeviceBase.h"
 #include "MFCapture.h"
+#include "DSCapture.h"
 #include "DeviceThreads.h"
 #include "CameraActivityMonitor.h"
 
@@ -15,6 +16,61 @@
 
 // Forward declaration
 class SequenceThread;
+
+enum class CaptureBackendKind {
+    MediaFoundation,
+    DirectShow,
+};
+
+class AutoCapture {
+public:
+    static std::vector<MFDeviceInfo> EnumerateDevices(
+        std::vector<CaptureBackendKind>* backends = nullptr);
+
+    int Open(const MFDeviceInfo& device, CaptureBackendKind backend);
+    void Close();
+    bool IsOpen() const;
+
+    std::vector<MFFormat> GetSupportedFormats() const;
+    int SetFormat(UINT32 width, UINT32 height, double fps = 0.0,
+                  const GUID* preferredSubtype = nullptr);
+    MFFormat GetCurrentFormat() const;
+
+    std::wstring GetDeviceId() const;
+    std::string GetBackendName() const;
+    std::string GetOrientationSummary() const;
+    UINT32 GetRotationDegrees() const;
+
+    int SnapImage(unsigned char* buf, size_t bufSize, DWORD timeoutMs = 5000);
+
+    std::vector<UVCControl> EnumerateControls();
+    int GetControlValue(const UVCControl& ctrl, long& value, long& flags);
+    int SetControlValue(const UVCControl& ctrl, long value, long flags);
+
+    int SetExposure(double ms);
+    double GetExposure() const;
+    bool SupportsManualExposure() const;
+
+    int SetROI(unsigned x, unsigned y, unsigned w, unsigned h);
+    int GetROI(unsigned& x, unsigned& y, unsigned& w, unsigned& h) const;
+    void ClearROI();
+
+    UINT32 GetWidth() const;
+    UINT32 GetHeight() const;
+    UINT32 GetBytesPerPixel() const;
+    UINT32 GetBitDepth() const;
+    UINT32 GetComponents() const;
+
+private:
+    bool UseMediaFoundation() const {
+        return activeBackend_ == CaptureBackendKind::MediaFoundation;
+    }
+
+    CaptureBackendKind activeBackend_ = CaptureBackendKind::MediaFoundation;
+    bool isOpen_ = false;
+    MFCapture mfCapture_;
+    DSCapture dsCapture_;
+};
 
 // ---------------------------------------------------------------------------
 // CUVCCamera — CCameraBase adapter wrapping MFCapture
@@ -70,22 +126,31 @@ public:
     int OnBinning(MM::PropertyBase* pProp, MM::ActionType eAct);
     int OnExposure(MM::PropertyBase* pProp, MM::ActionType eAct);
     int OnUVCControl(MM::PropertyBase* pProp, MM::ActionType eAct);
+    int OnImageOrientation(MM::PropertyBase* pProp, MM::ActionType eAct);
+    int OnCaptureOrientation(MM::PropertyBase* pProp, MM::ActionType eAct);
 
 private:
     friend class SequenceThread;
 
     int  InsertImage();
     int  ResizeImageBuffer();
+    int  OpenSelectedDevice();
+    void RefreshImageStateFromCapture();
+    std::vector<std::string> CollectResolutionChoices() const;
+    void RefreshSelectedDeviceProperties();
     void PopulateDeviceList();
     void RefreshDeviceChoices();
     void PopulateResolutions();
     void PopulateUVCControls();
-    void FlipImageVertically(unsigned char* buf, unsigned w, unsigned h, unsigned bpp);
+    void ApplyTranspose(unsigned char* buf, unsigned w, unsigned h, unsigned bpp);
+    void ApplyImageOrientation(unsigned char* buf, unsigned w, unsigned h,
+                               unsigned bpp);
+    unsigned EffectiveRotationDegrees() const;
 
-    MFCapture              capture_;
+    AutoCapture            capture_;
     std::vector<MFDeviceInfo> deviceList_;
     CameraActivityMonitor activityMonitor_;
-    std::wstring claimedDeviceKey_;
+    std::vector<CaptureBackendKind> deviceBackends_;
     std::vector<UVCControl>   uvcControls_;
 
     // Image buffer (for snap)
@@ -101,6 +166,8 @@ private:
     int          deviceIndex_   = 0;
     std::string  resolution_    = "640x480";
     std::string  pixelType_     = "8bit RGB";
+    std::string  imageOrientation_ = "Automatic";
+    std::wstring claimedDeviceKey_;
     int          binning_       = 1;
 
     // Sequence acquisition

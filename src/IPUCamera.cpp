@@ -2,8 +2,8 @@
 // Reuses MFCapture for capture + standard UVC controls, and adds
 // Intel ISP extension-unit controls via IKsControl / KsProperty.
 #include "IPUCamera.h"
-#include "ModuleInterface.h"
 #include "CameraClaimRegistry.h"
+#include "ModuleInterface.h"
 
 #include <sstream>
 #include <iomanip>
@@ -34,6 +34,7 @@ static std::string WtoA(const std::wstring& ws) {
     return s;
 }
 
+
 // Device names
 static const char* g_IPUDeviceName   = "IPUCamera";
 static const char* g_IPUDescription  = "Intel IPU6 MIPI Camera (DirectShow)";
@@ -50,7 +51,7 @@ static const char* g_Prop_FrameRate  = "FrameRate";
 #define IPU_ERR_FORMAT_FAILED     202
 #define IPU_ERR_SNAP_FAILED       203
 #define IPU_ERR_SEQ_RUNNING       204
-#define IPU_ERR_CAMERA_IN_USE  205
+#define IPU_ERR_CAMERA_IN_USE     205
 
 // ============================================================================
 // IPUSequenceThread
@@ -155,13 +156,13 @@ int IPUSequenceThread::svc() {
 
 CIPUCamera::CIPUCamera() {
     InitializeDefaultErrorMessages();
-    SetErrorText(IPU_ERR_CAMERA_IN_USE, "Selected camera is already in use by another UVCCamera driver instance or worker process");
 
     SetErrorText(IPU_ERR_NO_CAMERAS,    "No IPU/MIPI cameras found");
     SetErrorText(IPU_ERR_CAMERA_OPEN,   "Failed to open IPU camera");
     SetErrorText(IPU_ERR_FORMAT_FAILED, "Failed to set camera format");
     SetErrorText(IPU_ERR_SNAP_FAILED,   "Failed to capture image");
     SetErrorText(IPU_ERR_SEQ_RUNNING,   "Sequence acquisition is running");
+    SetErrorText(IPU_ERR_CAMERA_IN_USE, "Selected camera is already in use by another UVCCamera driver instance or worker process");
 
     // Device selection (pre-init)
     CreatePropertyWithHandler(g_Prop_Device, "", MM::String, false,
@@ -194,11 +195,11 @@ int CIPUCamera::Initialize() {
     if (deviceList_.empty())
         return IPU_ERR_NO_CAMERAS;
 
-    // If user hasn't explicitly picked a device, auto-detect an IPU/MIPI camera
+    // Honor the selected physical camera; never silently open a neighbor.
     int idx = deviceIndex_;
     if (idx < 0 || idx >= static_cast<int>(deviceList_.size())) return IPU_ERR_CAMERA_IN_USE;
     const auto& device = deviceList_[idx];
-    const auto claimKey = MakeCameraClaimKey(device);
+    const std::wstring claimKey = MakeCameraClaimKey(device);
     if (IsCameraDeviceClaimed(claimKey, this)) return IPU_ERR_CAMERA_IN_USE;
     capture_.Close();
     ReleaseClaimedCameraDevice(claimedDeviceKey_, this);
@@ -214,11 +215,6 @@ int CIPUCamera::Initialize() {
         return IPU_ERR_CAMERA_OPEN;
     }
     claimedDeviceKey_ = claimKey;
-    struct InitializationCleanup {
-        CIPUCamera* camera;
-        bool* initialized;
-        ~InitializationCleanup() { if (!*initialized) camera->Shutdown(); }
-    } cleanup{this, &initialized_};
 
     // Get initial format
     imgWidth_      = capture_.GetWidth();
@@ -229,6 +225,12 @@ int CIPUCamera::Initialize() {
     frameRate_     = capture_.GetFrameRate();
 
     ResizeImageBuffer();
+
+    struct InitializationCleanup {
+        CIPUCamera* camera;
+        bool* initialized;
+        ~InitializationCleanup() { if (!*initialized) camera->Shutdown(); }
+    } cleanup{this, &initialized_};
 
     // --- Create properties ---
 
@@ -245,6 +247,19 @@ int CIPUCamera::Initialize() {
     if (idx < (int)deviceList_.size())
         camName = WtoA(deviceList_[idx].friendlyName);
     err = CreateStringProperty("CameraName", camName.c_str(), true);
+    if (err != DEVICE_OK) return err;
+
+    std::string driverId;
+    if (idx < (int)deviceList_.size())
+        driverId = WtoA(capture_.GetDeviceId());
+    if (driverId.empty())
+        driverId = "Unknown";
+    err = CreateStringProperty("DriverVersion", driverId.c_str(), true);
+    if (err != DEVICE_OK) return err;
+    err = CreateStringProperty("CaptureBackend", "DirectShow", true);
+    if (err != DEVICE_OK) return err;
+    err = CreateStringProperty("CaptureOrientation",
+        capture_.GetOrientationSummary().c_str(), true);
     if (err != DEVICE_OK) return err;
 
     // Report whether extension units are available
@@ -302,6 +317,8 @@ int CIPUCamera::Initialize() {
     // --- Intel ISP / Extension Unit controls ---
     PopulateExtensionControls();
 
+    SetProperty(MM::g_Keyword_Transpose_Correction, "1");
+
     initialized_ = true;
     return DEVICE_OK;
 }
@@ -337,6 +354,9 @@ int CIPUCamera::SnapImage() {
         msg << "[SnapImage] DSCapture::SnapImage returned " << ret;
         LogMessage(msg.str().c_str(), true);
     }
+    if (ret == 0)
+        ApplyTranspose(imgBuf_.data(), GetImageWidth(), GetImageHeight(),
+                       GetImageBytesPerPixel());
     return (ret == 0) ? DEVICE_OK : IPU_ERR_SNAP_FAILED;
 }
 
@@ -448,6 +468,7 @@ int CIPUCamera::InsertImage() {
 // Property handlers
 // ============================================================================
 
+
 void CIPUCamera::RefreshDeviceChoices() {
     std::vector<std::string> names;
     for (const auto& dev : deviceList_) {
@@ -477,20 +498,25 @@ int CIPUCamera::OnCameraUsage(MM::PropertyBase* property, MM::ActionType action)
 int CIPUCamera::OnDevice(MM::PropertyBase* pProp, MM::ActionType eAct) {
     if (eAct == MM::BeforeGet) {
         RefreshDeviceChoices();
-        if (deviceIndex_ >= 0 && deviceIndex_ < static_cast<int>(deviceList_.size()))
+        if (deviceIndex_ >= 0 && deviceIndex_ < (int)deviceList_.size())
             pProp->Set(WtoA(deviceList_[deviceIndex_].friendlyName).c_str());
     } else if (eAct == MM::AfterSet) {
-        std::string value;
-        pProp->Get(value);
-        if (value.empty() && !initialized_) { deviceIndex_ = -1; return DEVICE_OK; }
-        for (size_t i = 0; i < deviceList_.size(); ++i) {
-            if (WtoA(deviceList_[i].friendlyName) != value) continue;
-            if (IsCameraDeviceClaimed(MakeCameraClaimKey(deviceList_[i]), this)) return IPU_ERR_CAMERA_IN_USE;
-            if (initialized_ && static_cast<int>(i) != deviceIndex_) return DEVICE_INVALID_PROPERTY_VALUE;
-            deviceIndex_ = static_cast<int>(i);
-            return DEVICE_OK;
+        std::string val;
+        pProp->Get(val);
+        if (val.empty() && !initialized_) { deviceIndex_ = -1; return DEVICE_OK; }
+        bool found = false;
+        for (int i = 0; i < (int)deviceList_.size(); i++) {
+            if (WtoA(deviceList_[i].friendlyName) == val) {
+                if (IsCameraDeviceClaimed(MakeCameraClaimKey(deviceList_[i]), this))
+                    return IPU_ERR_CAMERA_IN_USE;
+                if (initialized_ && i != deviceIndex_)
+                    return DEVICE_INVALID_PROPERTY_VALUE;
+                deviceIndex_ = i;
+                found = true;
+                break;
+            }
         }
-        return DEVICE_INVALID_PROPERTY_VALUE;
+        if (!found) return DEVICE_INVALID_PROPERTY_VALUE;
     }
     return DEVICE_OK;
 }

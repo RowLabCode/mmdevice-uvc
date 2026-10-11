@@ -7,11 +7,13 @@
 #include <dvdmedia.h>  // VIDEOINFOHEADER2, FORMAT_VideoInfo2
 #include <cmath>
 #include <algorithm>
+#include <cwctype>
 #include <cstring>
 #include <cstdio>
 #include <deque>
 #include <functional>
 #include <future>
+#include <sstream>
 
 // ============================================================================
 // ISampleGrabber — removed from Windows SDK (was in qedit.h)
@@ -50,6 +52,25 @@ static const GUID CLSID_NullRenderer =
 // ============================================================================
 // Helpers
 // ============================================================================
+
+static std::wstring ExtractUsbHardwareId(const std::wstring& devicePath) {
+    std::wstring lower = devicePath;
+    std::transform(lower.begin(), lower.end(), lower.begin(), towlower);
+
+    size_t vidPos = lower.find(L"vid_");
+    size_t pidPos = lower.find(L"pid_");
+    if (vidPos == std::wstring::npos || pidPos == std::wstring::npos)
+        return devicePath;
+
+    size_t vidEnd = lower.find(L"&", vidPos);
+    size_t pidEnd = lower.find(L"&", pidPos);
+    if (vidEnd == std::wstring::npos) vidEnd = lower.size();
+    if (pidEnd == std::wstring::npos) pidEnd = lower.size();
+
+    std::wstring vid = devicePath.substr(vidPos, vidEnd - vidPos);
+    std::wstring pid = devicePath.substr(pidPos, pidEnd - pidPos);
+    return vid + L"&" + pid;
+}
 
 static void FreeMediaType(AM_MEDIA_TYPE& mt) {
     if (mt.cbFormat > 0 && mt.pbFormat) {
@@ -400,6 +421,7 @@ std::vector<MFDeviceInfo> DSCapture::EnumerateDevices() {
             if (SUCCEEDED(pBag->Read(L"DevicePath", &var, nullptr)) &&
                 var.vt == VT_BSTR) {
                 info.symbolicLink = var.bstrVal;
+                info.deviceId = ExtractUsbHardwareId(var.bstrVal);
             }
             VariantClear(&var);
 
@@ -468,6 +490,23 @@ int DSCapture::Open(int deviceIndex) {
             fprintf(stderr, "DSCapture: Device index %d not found\n", deviceIndex);
             result = -3;
             return;
+        }
+
+        // Read device identifier from the selected moniker if available.
+        {
+            IPropertyBag* pBag = nullptr;
+            if (SUCCEEDED(pMoniker->BindToStorage(nullptr, nullptr,
+                                                  IID_IPropertyBag,
+                                                  (void**)&pBag))) {
+                VARIANT var;
+                VariantInit(&var);
+                if (SUCCEEDED(pBag->Read(L"DevicePath", &var, nullptr)) &&
+                    var.vt == VT_BSTR) {
+                    deviceId_ = ExtractUsbHardwareId(var.bstrVal);
+                }
+                VariantClear(&var);
+                pBag->Release();
+            }
         }
 
         // --- Create source filter ---
@@ -641,6 +680,8 @@ int DSCapture::Open(int deviceIndex) {
                 height_         = h;
                 impl_->bottomUp = bottomUp;
                 impl_->stride   = stride;
+                bottomUp_       = bottomUp;
+                signedStride_   = bottomUp ? -stride : stride;
                 if (connFps > 0) fps_ = connFps;
                 fprintf(stderr, "DSCapture: Format %ux%u, stride=%ld, fps=%.1f, bottomUp=%d\n",
                         width_, height_, impl_->stride, fps_, impl_->bottomUp);
@@ -735,12 +776,21 @@ void DSCapture::Close() {
     }
     width_  = 0;
     height_ = 0;
+    deviceId_.clear();
     closing_.store(false);
     fprintf(stderr, "[DSCapture::Close] done\n");
 }
 
 bool DSCapture::IsOpen() const {
     return impl_ && impl_->graph && impl_->mediaControl;
+}
+
+std::wstring DSCapture::GetDeviceId() const {
+    return deviceId_;
+}
+
+std::string DSCapture::GetBackendName() const {
+    return "DirectShow";
 }
 
 // ============================================================================
@@ -1102,6 +1152,13 @@ bool DSCapture::HasHardwareROI() const { return false; }
 // ============================================================================
 
 double DSCapture::GetFrameRate() const { return fps_; }
+
+std::string DSCapture::GetOrientationSummary() const {
+    std::ostringstream oss;
+    oss << "stride=" << signedStride_
+        << " layout=" << (bottomUp_ ? "bottom-up" : "top-down");
+    return oss.str();
+}
 
 // ============================================================================
 // OnFrame — not used directly (callback goes through DSGrabberCB)

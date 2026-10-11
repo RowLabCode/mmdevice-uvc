@@ -50,6 +50,12 @@ public:
                    const GUID* preferredSubtype = nullptr);
     MFFormat GetCurrentFormat() const;
 
+    // --- Device metadata ---
+    std::wstring GetDeviceId() const;
+    std::string GetBackendName() const;
+    std::string GetOrientationSummary() const;
+    UINT32 GetRotationDegrees() const;
+
     // --- Single frame capture ---
     int  SnapImage(unsigned char* buf, size_t bufSize, DWORD timeoutMs = 5000);
 
@@ -122,12 +128,19 @@ private:
     // Cached format list (populated before ConfigureDecoder alters native types)
     std::vector<MFFormat> cachedFormats_;
 
-    // True when the output buffer needs a vertical flip (bottom-up delivery)
-    bool needsFlip_ = false;
-    // Actual row byte stride from MF (abs value of MF_MT_DEFAULT_STRIDE).
-    // May be larger than width_ * bytesPerPixel_ due to alignment padding.
-    // Always use this as the source stride when copying raw MF buffers.
-    UINT32 mfStride_ = 0;
+    // Device metadata
+    std::wstring deviceId_;
+
+    // Signed negotiated stride. Positive is top-down; negative is bottom-up.
+    // Its absolute value may include row padding.
+    LONG mfStride_ = 0;
+    UINT32 nativeRotation_ = 0;
+    UINT32 outputRotation_ = 0;
+    bool hasOutputRotation_ = false;
+    // Actual access path observed on the most recently copied frame:
+    // 0=not captured yet, 1=IMF2DBuffer::Lock2D, 2=linear RGB DIB, 3=linear.
+    std::atomic<int> observedBufferPath_{0};
+    std::atomic<LONG> observedPitch_{0};
 
     // ROI (software crop)
     unsigned roiX_ = 0, roiY_ = 0, roiW_ = 0, roiH_ = 0;

@@ -2,6 +2,7 @@
 #include "MFCapture.h"
 
 #include <algorithm>
+#include <cwctype>
 #include <cstring>
 #include <cmath>
 #include <sstream>
@@ -20,6 +21,136 @@
 template <class T>
 static void SafeRelease(T*& p) {
     if (p) { p->Release(); p = nullptr; }
+}
+
+static HRESULT GetDefaultStride(IMFMediaType* type, LONG* stride) {
+    if (!type || !stride)
+        return E_POINTER;
+
+    LONG value = 0;
+    HRESULT hr = type->GetUINT32(
+        MF_MT_DEFAULT_STRIDE, reinterpret_cast<UINT32*>(&value));
+    if (FAILED(hr)) {
+        GUID subtype = GUID_NULL;
+        UINT32 width = 0;
+        UINT32 height = 0;
+        hr = type->GetGUID(MF_MT_SUBTYPE, &subtype);
+        if (SUCCEEDED(hr))
+            hr = MFGetAttributeSize(type, MF_MT_FRAME_SIZE, &width, &height);
+        if (SUCCEEDED(hr))
+            hr = MFGetStrideForBitmapInfoHeader(subtype.Data1, width, &value);
+        if (SUCCEEDED(hr))
+            type->SetUINT32(MF_MT_DEFAULT_STRIDE, static_cast<UINT32>(value));
+    }
+
+    if (SUCCEEDED(hr))
+        *stride = value;
+    return hr;
+}
+
+static HRESULT CopyMediaBufferToPacked(
+    IMFMediaBuffer* mediaBuf,
+    BYTE* dest,
+    size_t destSize,
+    UINT32 frameWidth,
+    UINT32 frameHeight,
+    UINT32 bytesPerPixel,
+    LONG defaultStride,
+    bool linearRgbDib,
+    int* observedPath,
+    LONG* observedPitch,
+    UINT32 roiX = 0,
+    UINT32 roiY = 0,
+    UINT32 roiWidth = 0,
+    UINT32 roiHeight = 0)
+{
+    if (!mediaBuf || !dest)
+        return E_POINTER;
+
+    const UINT32 outWidth = roiWidth ? roiWidth : frameWidth;
+    const UINT32 outHeight = roiHeight ? roiHeight : frameHeight;
+    const UINT32 dstStride = outWidth * bytesPerPixel;
+    if (destSize < static_cast<size_t>(dstStride) * outHeight)
+        return MF_E_BUFFERTOOSMALL;
+
+    IMF2DBuffer* buffer2D = nullptr;
+    if (SUCCEEDED(mediaBuf->QueryInterface(IID_PPV_ARGS(&buffer2D)))) {
+        BYTE* scanline0 = nullptr;
+        LONG pitch = 0;
+        HRESULT hr = buffer2D->Lock2D(&scanline0, &pitch);
+        if (SUCCEEDED(hr)) {
+            if (observedPath) *observedPath = 1;
+            if (observedPitch) *observedPitch = pitch;
+            static std::atomic<bool> loggedPitch{false};
+            if (!loggedPitch.exchange(true)) {
+                fprintf(stderr, "MFCapture: Lock2D pitch=%ld (%s)\n",
+                        pitch, pitch < 0 ? "bottom-up" : "top-down");
+            }
+            for (UINT32 row = 0; row < outHeight; ++row) {
+                const UINT32 imageRow = roiY + row;
+                const BYTE* srcLine =
+                    scanline0 + static_cast<ptrdiff_t>(imageRow) * pitch
+                    + static_cast<size_t>(roiX) * bytesPerPixel;
+                memcpy(dest + static_cast<size_t>(row) * dstStride,
+                       srcLine, dstStride);
+            }
+            buffer2D->Unlock2D();
+        }
+        buffer2D->Release();
+        if (SUCCEEDED(hr))
+            return hr;
+    }
+
+    BYTE* rawData = nullptr;
+    DWORD maxLen = 0;
+    DWORD curLen = 0;
+    HRESULT hr = mediaBuf->Lock(&rawData, &maxLen, &curLen);
+    if (FAILED(hr))
+        return hr;
+
+    const LONG signedStride = defaultStride != 0
+        ? defaultStride
+        : static_cast<LONG>(frameWidth * bytesPerPixel);
+    const size_t srcStride = static_cast<size_t>(std::abs(signedStride));
+    const bool bottomUp = linearRgbDib || signedStride < 0;
+    if (observedPath) *observedPath = linearRgbDib ? 2 : 3;
+    if (observedPitch) {
+        *observedPitch = bottomUp
+            ? -static_cast<LONG>(srcStride)
+            : static_cast<LONG>(srcStride);
+    }
+    for (UINT32 row = 0; row < outHeight; ++row) {
+        const UINT32 imageRow = roiY + row;
+        const UINT32 memoryRow = bottomUp
+            ? (frameHeight - 1 - imageRow)
+            : imageRow;
+        const BYTE* srcLine =
+            rawData + static_cast<size_t>(memoryRow) * srcStride
+            + static_cast<size_t>(roiX) * bytesPerPixel;
+        memcpy(dest + static_cast<size_t>(row) * dstStride,
+               srcLine, dstStride);
+    }
+    mediaBuf->Unlock();
+    return S_OK;
+}
+
+static std::wstring ExtractUsbHardwareId(const std::wstring& symbolicLink) {
+    std::wstring lower = symbolicLink;
+    std::transform(lower.begin(), lower.end(), lower.begin(), towlower);
+
+    size_t vidPos = lower.find(L"vid_");
+    size_t pidPos = lower.find(L"pid_");
+    if (vidPos == std::wstring::npos || pidPos == std::wstring::npos)
+        return symbolicLink;
+
+    size_t vidEnd = lower.find(L"&", vidPos);
+    size_t pidEnd = lower.find(L"&", pidPos);
+    if (vidEnd == std::wstring::npos) vidEnd = lower.size();
+    if (pidEnd == std::wstring::npos) pidEnd = lower.size();
+
+    std::wstring vid = symbolicLink.substr(vidPos, vidEnd - vidPos);
+    std::wstring pid = symbolicLink.substr(pidPos, pidEnd - pidPos);
+    return vid + L"&" + pid;
 }
 
 std::atomic<int> MFCapture::sMFRefCount_{0};
@@ -44,6 +175,14 @@ void MFCapture::MFShutdown() {
 
 MFCapture::MFCapture() {
     MFStartup();
+}
+
+std::wstring MFCapture::GetDeviceId() const {
+    return deviceId_;
+}
+
+std::string MFCapture::GetBackendName() const {
+    return "MediaFoundation";
 }
 
 MFCapture::~MFCapture() {
@@ -95,7 +234,11 @@ std::vector<MFDeviceInfo> MFCapture::EnumerateDevices() {
             devices[i]->GetAllocatedString(
                 MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE_VIDCAP_SYMBOLIC_LINK,
                 &link, &len);
-            if (link) { info.symbolicLink = link; CoTaskMemFree(link); }
+            if (link) {
+                info.symbolicLink = link;
+                info.deviceId = ExtractUsbHardwareId(link);
+                CoTaskMemFree(link);
+            }
 
             result.push_back(std::move(info));
             devices[i]->Release();
@@ -147,6 +290,7 @@ int MFCapture::Open(int deviceIndex) {
         &linkStr, &linkLen);
     std::wstring symLink;
     if (linkStr) { symLink = linkStr; CoTaskMemFree(linkStr); }
+    deviceId_ = ExtractUsbHardwareId(symLink);
 
     hr = devices[deviceIndex]->ActivateObject(IID_PPV_ARGS(&source_));
     for (UINT32 i = 0; i < count; i++) devices[i]->Release();
@@ -224,6 +368,7 @@ int MFCapture::Open(const std::wstring& symbolicLink) {
     if (!found) return -2;
     if (FAILED(hr)) return (int)hr;
 
+    deviceId_ = ExtractUsbHardwareId(symbolicLink);
     source_->QueryInterface(IID_PPV_ARGS(&procAmp_));
     source_->QueryInterface(IID_PPV_ARGS(&camControl_));
 
@@ -264,6 +409,7 @@ int MFCapture::CreateSourceReader() {
 
 int MFCapture::ConfigureDecoder() {
     if (!reader_) return -1;
+    UINT32 nativeRotation = 0;
 
     // --- Step 1: Obtain base native type (for dimensions and as output-type template) ---
     //
@@ -299,6 +445,9 @@ int MFCapture::ConfigureDecoder() {
         reader_->GetCurrentMediaType(
             (DWORD)MF_SOURCE_READER_FIRST_VIDEO_STREAM, &baseType);
     }
+    if (baseType)
+        baseType->GetUINT32(MF_MT_VIDEO_ROTATION, &nativeRotation);
+    nativeRotation_ = nativeRotation;
 
     // --- Step 2: Build output-type descriptor ---
     // Use a *minimal* type (major type + subtype only).  IMFSourceReader::
@@ -345,9 +494,11 @@ int MFCapture::ConfigureDecoder() {
             (DWORD)MF_SOURCE_READER_FIRST_VIDEO_STREAM, &curType);
         if (curType) {
             curType->GetGUID(MF_MT_SUBTYPE, &subtype_);
-            UINT32 stride = 0;
-            curType->GetUINT32(MF_MT_DEFAULT_STRIDE, &stride);
-            bytesPerPixel_ = (stride > 0 && width_ > 0) ? stride / width_ : 2;
+            LONG stride = 0;
+            GetDefaultStride(curType, &stride);
+            bytesPerPixel_ = (stride != 0 && width_ > 0)
+                ? static_cast<UINT32>(std::abs(stride)) / width_
+                : 2;
             bitDepth_ = 8;
             components_ = bytesPerPixel_;
             SafeRelease(curType);
@@ -358,9 +509,12 @@ int MFCapture::ConfigureDecoder() {
     SafeRelease(outType);
 
     // Read back the actual negotiated output type to get accurate frame
-    // dimensions (decoder may adjust for stride alignment) and to detect
-    // bottom-up delivery (negative MF_MT_DEFAULT_STRIDE).
-    needsFlip_ = false;
+    // dimensions (decoder may adjust for stride alignment) and signed stride.
+    mfStride_ = 0;
+    outputRotation_ = 0;
+    hasOutputRotation_ = false;
+    observedBufferPath_.store(0);
+    observedPitch_.store(0);
     {
         IMFMediaType* actualType = nullptr;
         if (SUCCEEDED(reader_->GetCurrentMediaType(
@@ -371,16 +525,24 @@ int MFCapture::ConfigureDecoder() {
                 width_  = outW;
                 height_ = outH;
             }
-            // MF_MT_DEFAULT_STRIDE is stored as UINT32 but is semantically INT32;
-            // a negative value signals bottom-up (flipped) row order.
-            UINT32 strideU = 0;
-            actualType->GetUINT32(MF_MT_DEFAULT_STRIDE, &strideU);
-            INT32 strideSigned = static_cast<INT32>(strideU);
-            needsFlip_ = (strideSigned < 0);
-            // Store the absolute stride; fall back to packed width if not set.
-            mfStride_ = (strideSigned != 0)
-                ? static_cast<UINT32>(std::abs(strideSigned))
-                : width_ * bytesPerPixel_;
+            actualType->GetGUID(MF_MT_SUBTYPE, &subtype_);
+            if (FAILED(GetDefaultStride(actualType, &mfStride_)))
+                mfStride_ = static_cast<LONG>(width_ * bytesPerPixel_);
+            UINT32 outputRotation = 0;
+            hasOutputRotation_ = SUCCEEDED(
+                actualType->GetUINT32(MF_MT_VIDEO_ROTATION, &outputRotation));
+            outputRotation_ = outputRotation;
+            fprintf(
+                stderr,
+                "MFCapture: negotiated %ux%u subtype=%08lx stride=%ld (%s), "
+                "rotation native=%u output=%u\n",
+                width_,
+                height_,
+                static_cast<unsigned long>(subtype_.Data1),
+                mfStride_,
+                mfStride_ < 0 ? "bottom-up" : "top-down",
+                nativeRotation,
+                outputRotation);
             SafeRelease(actualType);
         }
     }
@@ -416,6 +578,9 @@ void MFCapture::ReleaseAll() {
     }
     width_ = height_ = 0;
     roiX_ = roiY_ = roiW_ = roiH_ = 0;
+    deviceId_.clear();
+    observedBufferPath_.store(0);
+    observedPitch_.store(0);
 }
 
 bool MFCapture::IsOpen() const {
@@ -569,47 +734,32 @@ int MFCapture::ReadOneSample(unsigned char* buf, size_t bufSize, DWORD timeoutMs
         return (int)hr;
     }
 
-    BYTE* rawData = nullptr;
-    DWORD maxLen = 0, curLen = 0;
-    hr = mediaBuf->Lock(&rawData, &maxLen, &curLen);
+    int observedPath = 0;
+    LONG observedPitch = 0;
+    const bool linearRgbDib =
+        subtype_ == MFVideoFormat_RGB24 || subtype_ == MFVideoFormat_RGB32;
+    hr = CopyMediaBufferToPacked(
+        mediaBuf,
+        buf,
+        bufSize,
+        width_,
+        height_,
+        bytesPerPixel_,
+        mfStride_,
+        linearRgbDib,
+        &observedPath,
+        &observedPitch,
+        roiX_,
+        roiY_,
+        roiW_,
+        roiH_);
     if (SUCCEEDED(hr)) {
-        // Handle ROI crop
-        // Handle ROI crop
-        if (roiW_ > 0 && roiH_ > 0) {
-            // Use mfStride_ (actual padded row stride) as the source stride.
-            UINT32 srcStride = mfStride_ ? mfStride_ : width_ * bytesPerPixel_;
-            UINT32 dstStride = roiW_ * bytesPerPixel_;
-            size_t needed = (size_t)dstStride * roiH_;
-            if (bufSize >= needed) {
-                // MF RGB is bottom-up, so flip the ROI calculation
-                for (unsigned row = 0; row < roiH_; row++) {
-                    unsigned srcRow = (height_ - 1 - (roiY_ + row));
-                    const BYTE* srcLine = rawData + srcRow * srcStride + roiX_ * bytesPerPixel_;
-                    // Write top-down into output buffer
-                    unsigned dstRow = roiH_ - 1 - row;
-                    memcpy(buf + dstRow * dstStride, srcLine, dstStride);
-                }
-            }
-        } else {
-            // Full frame — copy row-by-row stripping padding.
-            UINT32 srcStride = mfStride_ ? mfStride_ : width_ * bytesPerPixel_;
-            UINT32 dstStride = width_ * bytesPerPixel_;
-            size_t needed    = (size_t)dstStride * height_;
-            if (bufSize >= needed) {
-                for (unsigned row = 0; row < height_; row++) {
-                    unsigned srcRow = needsFlip_ ? (height_ - 1 - row) : row;
-                    memcpy(buf + row * dstStride,
-                           rawData + srcRow * srcStride,
-                           dstStride);
-                }
-            }
-        }
-        mediaBuf->Unlock();
+        observedBufferPath_.store(observedPath);
+        observedPitch_.store(observedPitch);
     }
-
     mediaBuf->Release();
     sample->Release();
-    return 0;
+    return SUCCEEDED(hr) ? 0 : static_cast<int>(hr);
 }
 
 // ---------------------------------------------------------------------------
@@ -684,30 +834,34 @@ DWORD WINAPI MFCapture::CaptureThreadProc(LPVOID param) {
         IMFMediaBuffer* mediaBuf = nullptr;
         hr = sample->ConvertToContiguousBuffer(&mediaBuf);
         if (SUCCEEDED(hr)) {
-            BYTE* rawData = nullptr;
-            DWORD maxLen = 0, curLen = 0;
-            hr = mediaBuf->Lock(&rawData, &maxLen, &curLen);
-            if (SUCCEEDED(hr) && self->frameCallback_) {
-                // De-stride: copy row-by-row stripping MF padding so the
-                // callback receives a tightly-packed buffer.
-                UINT32 w         = self->width_;
-                UINT32 h         = self->height_;
-                UINT32 srcStride = self->mfStride_ ? self->mfStride_ : w * self->bytesPerPixel_;
-                UINT32 dstStride = w * self->bytesPerPixel_;
-                bool   flip      = self->needsFlip_;
-                size_t needed    = (size_t)dstStride * h;
-
-                UINT32 bpp = self->bytesPerPixel_;
-
-                // Always copy into a temp buffer for de-striding and optional flip.
+            if (self->frameCallback_) {
+                const UINT32 w = self->width_;
+                const UINT32 h = self->height_;
+                const UINT32 bpp = self->bytesPerPixel_;
+                const size_t needed =
+                    static_cast<size_t>(w) * h * bpp;
                 std::vector<BYTE> tmp(needed);
-                for (UINT32 row = 0; row < h; row++) {
-                    UINT32 srcRow = flip ? (h - 1 - row) : row;
-                    memcpy(tmp.data() + row * dstStride,
-                           rawData + srcRow * srcStride, dstStride);
+                int observedPath = 0;
+                LONG observedPitch = 0;
+                const bool linearRgbDib =
+                    self->subtype_ == MFVideoFormat_RGB24 ||
+                    self->subtype_ == MFVideoFormat_RGB32;
+                hr = CopyMediaBufferToPacked(
+                    mediaBuf,
+                    tmp.data(),
+                    tmp.size(),
+                    w,
+                    h,
+                    bpp,
+                    self->mfStride_,
+                    linearRgbDib,
+                    &observedPath,
+                    &observedPitch);
+                if (SUCCEEDED(hr)) {
+                    self->observedBufferPath_.store(observedPath);
+                    self->observedPitch_.store(observedPitch);
+                    self->frameCallback_(tmp.data(), needed, w, h, bpp);
                 }
-                self->frameCallback_(tmp.data(), needed, w, h, bpp);
-                mediaBuf->Unlock();
             }
             mediaBuf->Release();
         }
@@ -1148,4 +1302,29 @@ bool MFCapture::HasHardwareROI() const {
 
 double MFCapture::GetFrameRate() const {
     return fps_;
+}
+
+std::string MFCapture::GetOrientationSummary() const {
+    const int path = observedBufferPath_.load();
+    const char* pathName = path == 1 ? "lock2d" :
+        path == 2 ? "linear-rgb-dib" : path == 3 ? "linear" : "unobserved";
+    std::ostringstream oss;
+    oss << "negotiatedStride=" << mfStride_
+        << " buffer=" << pathName
+        << " observedPitch=" << observedPitch_.load()
+        << " rotation=" << nativeRotation_ << "/" << outputRotation_
+        << " normalization=top-down";
+    return oss.str();
+}
+
+UINT32 MFCapture::GetRotationDegrees() const {
+    const UINT32 rotation = hasOutputRotation_ ? outputRotation_ : nativeRotation_;
+    switch (rotation) {
+    case 90:
+    case 180:
+    case 270:
+        return rotation;
+    default:
+        return 0;
+    }
 }

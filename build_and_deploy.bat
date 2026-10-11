@@ -2,7 +2,7 @@
 setlocal
 
 set CMAKE="C:\Program Files (x86)\Microsoft Visual Studio\18\BuildTools\Common7\IDE\CommonExtensions\Microsoft\CMake\CMake\bin\cmake.exe"
-set BUILD_DIR=C:\Users\cjr101\Box\Projects\mmdevice-uvc\build
+set BUILD_DIR=%~dp0build
 set OUT_DLL=%BUILD_DIR%\Release\mmgr_dal_UVCCamera.dll
 set MM_DIR=C:\Users\cjr101\AppData\Local\pymmcore-plus\pymmcore-plus\mm\Micro-Manager_2.0.3_20260315
 
